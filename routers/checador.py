@@ -23,7 +23,7 @@ router = APIRouter()
 
 CDMX               = timezone(timedelta(hours=-6))
 CRM_URL            = "https://crm.navytrainingcenter.com"
-QR_VIDA_SEG        = 15      # cuánto vive un QR sin usarse
+QR_VIDA_SEG        = 60      # cuánto vive un QR sin usarse (con 15 s vencía mientras se escaneaba: "El QR ya cambió")
 RADIO_M            = 300     # distancia máxima a la sucursal
 # Validación de ubicación: apagada por defecto mientras se prueba.
 # Para prenderla: en Railway, variable CHECADOR_UBICACION=on (no hay que tocar código).
@@ -728,6 +728,30 @@ async def escanear(body: Escaneo, request: Request):
   }).execute().data[0]
   return {"ok": True, "tipo": "entrada", "estado": "confirmada" if estado_ini == "automatica" else "pendiente",
           "checada_id": ent["id"], "nombre": s.get("nombre"), "sucursal": suc["nombre"]}
+
+
+class CorreoStaff(BaseModel):
+  email: str
+
+
+@router.post("/es-staff")
+async def es_staff(body: CorreoStaff):
+  """Para el login de la app: ¿este correo es de alguien del staff activo? (así puede entrar aunque no sea cliente)"""
+  correo = (body.email or "").strip().lower()
+  if "@" not in correo:
+    return {"staff": False}
+  filas = supabase.table("staff").select("id, estatus").ilike("email", correo).limit(1).execute().data or []
+  return {"staff": bool(filas and (filas[0].get("estatus") or "Activo").lower() not in ("inactivo", "baja"))}
+
+
+@router.get("/soy-staff")
+async def soy_staff(request: Request):
+  """Para la app: ¿la sesión es de alguien del staff? Decide si se muestra el módulo del checador."""
+  try:
+    s = _staff(request)
+  except HTTPException:
+    return {"staff": False}
+  return {"staff": True, "nombre": s.get("nombre"), "coach": _es_coach(s)}
 
 
 @router.get("/estado/{checada_id}")
