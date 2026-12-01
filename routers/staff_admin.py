@@ -789,6 +789,7 @@ class ReglaIn(BaseModel):
   niveles: list[str] | None = None
   sucursal_ids: list[str] | None = None
   tipos_clase: list[str] | None = None
+  clases: list[str] | None = None        # nombres de clase (HYROX, HYBRID FULL BODY…)
   duraciones: list[int] | None = None
   dias_semana: list[int] | None = None
   hora_desde: str | None = None
@@ -813,10 +814,16 @@ def _regla_limpia(b: ReglaIn) -> dict:
   return {
     "nombre": b.nombre.strip(), "monto": b.monto, "niveles": vacio(b.niveles), "sucursal_ids": vacio(b.sucursal_ids),
     "tipos_clase": vacio(b.tipos_clase), "duraciones": vacio(b.duraciones), "dias_semana": vacio(b.dias_semana),
+    "clases": vacio(sorted({_nombre_clase(x) for x in (b.clases or []) if _nombre_clase(x)})),
     "hora_desde": b.hora_desde or None, "hora_hasta": b.hora_hasta or None,
     "min_asistentes": b.min_asistentes, "min_ocupacion_pct": b.min_ocupacion_pct, "acumulable": b.acumulable,
     "vigente_desde": b.vigente_desde or _hoy(), "vigente_hasta": b.vigente_hasta or None,
   }
+
+
+def _nombre_clase(n: str | None) -> str:
+  """Nombre de clase normalizado para comparar: mayúsculas y un solo espacio."""
+  return " ".join((n or "").upper().split())
 
 
 @router.get("/bonos")
@@ -824,10 +831,14 @@ async def ver_bonos(request: Request):
   s = _admin(request)
   _solo_direccion(s)
   reglas = supabase.table("reglas_bono").select("*").eq("activo", True).order("created_at").execute().data or []
+  # Clases para elegir: el catálogo (los nombres que salen al crear una clase) + las que se dieron hace poco
+  nombres = {_nombre_clase(c.get("nombre")) for c in
+             supabase.table("catalogos_clases").select("nombre").eq("estatus", "Activo").execute().data or []}
   desde = (_ahora() - timedelta(days=60)).isoformat()
-  tipos = sorted({(f.get("tipo_clase") or "").strip() for f in supabase.table("clases").select("tipo_clase")
-                  .gte("horario", desde).limit(5000).execute().data or [] if (f.get("tipo_clase") or "").strip()})
-  return {"reglas": reglas, "niveles": NIVELES, "tipos_clase": tipos, "duraciones": _duraciones_en_uso()}
+  nombres |= {_nombre_clase(f.get("nombre_clase")) for f in supabase.table("clases").select("nombre_clase")
+              .gte("horario", desde).neq("estado", "Cancelada").limit(5000).execute().data or []
+              if not _es_open_gym(f.get("nombre_clase"))}
+  return {"reglas": reglas, "niveles": NIVELES, "clases": sorted(n for n in nombres if n), "duraciones": _duraciones_en_uso()}
 
 
 @router.post("/bonos")

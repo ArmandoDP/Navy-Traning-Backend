@@ -827,6 +827,7 @@ def _bonos(c: dict, nivel: str | None, asistentes: int, duracion: int, inicio: d
   cupo = c.get("capacidad_max") or 0
   ocupacion = (asistentes / cupo * 100) if cupo else 0
   tipo = (c.get("tipo_clase") or "").strip().lower()
+  nombre_clase = " ".join((c.get("nombre_clase") or "").upper().split())
   hora = local.strftime("%H:%M")
   dia = local.isoweekday() % 7
   cumplen = []
@@ -835,6 +836,8 @@ def _bonos(c: dict, nivel: str | None, asistentes: int, duracion: int, inicio: d
     if r.get("niveles") and (nivel or "") not in r["niveles"]: continue
     if r.get("sucursal_ids") and c["sucursal_id"] not in r["sucursal_ids"]: continue
     if r.get("tipos_clase") and tipo not in [t.strip().lower() for t in r["tipos_clase"]]: continue
+    # Por clase (HYROX, HYBRID FULL BODY…): se compara el nombre, sin importar mayúsculas ni espacios de más
+    if r.get("clases") and nombre_clase not in {" ".join((x or "").upper().split()) for x in r["clases"]}: continue
     if r.get("duraciones") and duracion not in r["duraciones"]: continue
     if r.get("dias_semana") and dia not in r["dias_semana"]: continue
     if r.get("hora_desde") and hora < r["hora_desde"][:5]: continue
