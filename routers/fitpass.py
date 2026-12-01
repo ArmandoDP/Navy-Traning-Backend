@@ -15,6 +15,7 @@ Registrar en main.py:
   from routers.fitpass import router as fitpass_router
   app.include_router(fitpass_router, prefix="/fitpass")
 """
+import asyncio
 import re
 from datetime import datetime, timezone
 from fastapi import APIRouter, HTTPException, Request
@@ -24,6 +25,22 @@ from services.auth_app import staff_de_sesion
 from routers.sincronizacion import sincronizar_cupos
 
 router = APIRouter()
+
+
+_tareas_sync: set = set()
+
+
+def _sincronizar_en_segundo_plano(clase_id: str):
+  """Avisa a Wellhub y TotalPass del nuevo cupo SIN hacer esperar al staff: esa llamada tarda varios segundos
+  (autenticación + 2 plataformas) y la pantalla se quedaba "cargando". Si falla, queda en el registro del servidor."""
+  async def _corre():
+    try:
+      await sincronizar_cupos(clase_id)
+    except Exception as e:
+      print(f"fitpass: no se pudieron sincronizar los cupos de la clase {clase_id}: {e}")
+  tarea = asyncio.create_task(_corre())
+  _tareas_sync.add(tarea)                       # se guarda una referencia para que no se recoja a medias
+  tarea.add_done_callback(_tareas_sync.discard)
 ORIGEN = "Fitpass"
 ETIQUETA = "Lugar Fitpass"
 ROLES = {"direccion", "gerente", "staff_navy", "admin", "super_admin"}
@@ -148,9 +165,9 @@ async def _apartar_elegidos(body: ApartarIn, clase: dict, activas: list[dict]):
   for r in a_quitar:
     supabase.table("reservas").update({"estatus": "Cancelada"}).eq("id", r["id"]).execute()
 
-  sync = await sincronizar_cupos(clase["id"])
+  _sincronizar_en_segundo_plano(clase["id"])
   total = len(fitpass) - len(a_quitar) + len(a_agregar)
-  return {"ok": True, "lugares": total, "movidos": mover, "cupos": {"total": sync.get("total"), "capacidad": sync.get("capacidad")}}
+  return {"ok": True, "lugares": total, "movidos": mover}
 
 
 class AgregarIn(BaseModel):
@@ -176,8 +193,8 @@ async def agregar_lugar(body: AgregarIn, request: Request):
     "clase_id": clase["id"], "cliente_id": None, "estatus": "Confirmada", "origen": ORIGEN,
     "nombre_externo": ETIQUETA, "spot_id": body.spot_id,
   }]).execute()
-  sync = await sincronizar_cupos(clase["id"])
-  return {"ok": True, "cupos": {"total": sync.get("total"), "capacidad": sync.get("capacidad")}}
+  _sincronizar_en_segundo_plano(clase["id"])
+  return {"ok": True}
 
 
 class SoltarIn(BaseModel):
@@ -195,8 +212,8 @@ async def soltar_lugar(body: SoltarIn, request: Request):
     raise HTTPException(status_code=400, detail="Ese lugar ya tiene a una persona asignada: primero quítale el lugar.")
   _clase(fila[0]["clase_id"])
   supabase.table("reservas").update({"estatus": "Cancelada"}).eq("id", body.reserva_id).execute()
-  sync = await sincronizar_cupos(fila[0]["clase_id"])
-  return {"ok": True, "cupos": {"total": sync.get("total"), "capacidad": sync.get("capacidad")}}
+  _sincronizar_en_segundo_plano(fila[0]["clase_id"])
+  return {"ok": True}
 
 
 @router.post("/apartar")
@@ -232,8 +249,8 @@ async def apartar(body: ApartarIn, request: Request):
     for r in sorted(libres_fp, key=lambda x: x["created_at"], reverse=True)[:quitar]:
       supabase.table("reservas").update({"estatus": "Cancelada"}).eq("id", r["id"]).execute()
 
-  sync = await sincronizar_cupos(clase["id"])
-  return {"ok": True, "lugares": body.lugares, "cupos": {"total": sync.get("total"), "capacidad": sync.get("capacidad")}}
+  _sincronizar_en_segundo_plano(clase["id"])
+  return {"ok": True, "lugares": body.lugares}
 
 
 # ── Asignar ───────────────────────────────────────────────────────────────────
