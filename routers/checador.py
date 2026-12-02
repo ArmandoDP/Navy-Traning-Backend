@@ -14,6 +14,7 @@
 #     salvo el primero de Front Desk / gerencia que llega cuando no hay nadie más para confirmarlo.
 #   - La salida no necesita confirmación.
 import hashlib, math, os, secrets, time
+import httpx
 from datetime import date, datetime, timedelta, timezone
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
@@ -581,7 +582,40 @@ async def confirmar(body: Confirmar, request: Request):
   r = supabase.table("checadas").update(cambios).eq("id", ch["id"]).eq("estado", "pendiente").execute()
   if not r.data:
     raise HTTPException(status_code=409, detail="Alguien más ya la revisó.")
+
+  # Aviso al celular del staff (si no tiene la app abierta)
+  suc = supabase.table("sucursales").select("nombre").eq("id", ch["sucursal_id"]).limit(1).execute().data
+  lugar = suc[0]["nombre"] if suc else "Navy"
+  quien = (s.get("nombre") or "").strip().split(" ")[0] or "Front Desk"
+  if body.accion == "confirmar":
+    await _push_staff(ch["staff_id"], "✅ Entrada confirmada", f"{quien} confirmó tu entrada en {lugar}. ¡Buen día!",
+                      {"tipo": "checada_confirmada", "checada_id": ch["id"]})
+  else:
+    await _push_staff(ch["staff_id"], "Tu entrada no se confirmó", f"{lugar}: {body.motivo.strip()}. Acércate a Front Desk.",
+                      {"tipo": "checada_rechazada", "checada_id": ch["id"]})
   return {"ok": True, "estado": cambios["estado"]}
+
+
+async def _push_staff(staff_id: str, titulo: str, cuerpo: str, data: dict):
+  """Notificación al celular del staff. Su app está ligada a su cuenta de cliente (mismo correo).
+  Si no tiene la app o no dio permiso, no pasa nada."""
+  try:
+    st = supabase.table("staff").select("email").eq("id", staff_id).limit(1).execute().data
+    correo = (st[0].get("email") or "").strip() if st else ""
+    if not correo:
+      return
+    cli = supabase.table("clientes").select("id").ilike("email", correo).limit(1).execute().data
+    if not cli:
+      return
+    tokens = [t["token"] for t in (supabase.table("push_tokens").select("token").eq("cliente_id", cli[0]["id"]).execute().data or [])
+              if (t.get("token") or "").startswith("ExponentPushToken")]
+    if not tokens:
+      return
+    async with httpx.AsyncClient(timeout=8.0) as c:
+      await c.post("https://exp.host/--/api/v2/push/send",
+                   json=[{"to": t, "title": titulo, "body": cuerpo, "sound": "default", "data": data, "priority": "high"} for t in tokens])
+  except Exception as e:
+    print("Push al staff falló:", e)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -728,6 +762,75 @@ async def escanear(body: Escaneo, request: Request):
   }).execute().data[0]
   return {"ok": True, "tipo": "entrada", "estado": "confirmada" if estado_ini == "automatica" else "pendiente",
           "checada_id": ent["id"], "nombre": s.get("nombre"), "sucursal": suc["nombre"]}
+
+
+PUESTOS = {"coach": "Coach", "front": "Front Desk", "galley": "The Galley", "limpieza": "Limpieza",
+           "manager": "Gerencia", "submanager": "Gerencia", "admin": "Dirección"}
+
+
+@router.get("/mi-dia")
+async def mi_dia(request: Request):
+  """Para la tarjeta del Home del staff: su rol, su turno o sus clases de hoy, si ya checó y desde cuándo puede."""
+  s = _staff(request)
+  ini, fin = _dia_cdmx()
+  hoy = _ahora().astimezone(CDMX).date()
+  coach = _es_coach(s)
+  tipo = (s.get("tipo") or "").lower()
+  gerencia = not coach and (tipo in ("manager", "submanager", "admin") or (s.get("rol") or "").lower() in ("gerente", "admin", "direccion"))
+
+  # Lo último que checó hoy
+  ult = supabase.table("checadas").select("id, sucursal_id, tipo, estado, registrado_at, confirmado_por")\
+    .eq("staff_id", s["id"]).gte("registrado_at", ini.isoformat()).neq("estado", "rechazada")\
+    .order("registrado_at", desc=True).limit(1).execute().data
+  u = ult[0] if ult else None
+  estado = None
+  if u and u["tipo"] == "entrada":
+    estado = "pendiente" if u["estado"] == "pendiente" else "adentro"
+  elif u and u["tipo"] == "salida":
+    estado = "salio"
+
+  # Su sucursal de hoy: donde checó; si no, donde tiene clases o turno hoy; si no, la asignada
+  sucs = [x for x in (list(_sucursales_de(s)) or [s.get("sucursal_asignada_id")]) if x]
+  suc_id, clases, bloques = (u["sucursal_id"] if u else None), [], []
+  for cand in ([suc_id] if suc_id else []) + [x for x in sucs if x != suc_id]:
+    clases = _clases_hoy(s["id"], cand) if coach else []
+    bloques = [] if coach else bloques_del_dia(s["id"], cand, hoy)
+    if clases or bloques or cand == suc_id:
+      suc_id = cand
+      break
+  suc_id = suc_id or (s.get("sucursal_asignada_id") or (sucs[0] if sucs else None))
+  suc = supabase.table("sucursales").select("id, nombre").eq("id", suc_id).limit(1).execute().data if suc_id else []
+
+  out: dict = {
+    "nombre": (s.get("nombre") or "").strip().split(" ")[0], "rol": "coach" if coach else ("gerencia" if gerencia else "staff"),
+    "puesto": PUESTOS.get(tipo, (s.get("tipo") or "Staff").title()), "sucursal": suc[0] if suc else None,
+    "estado": estado, "checada_id": u["id"] if u else None, "hora": u["registrado_at"] if u else None,
+    "clases": [{k: c[k] for k in ("id", "nombre", "horario", "duracion", "cupo", "room", "reservas")} for c in clases],
+    "turno": None, "puede_desde": None, "termina": None, "proximo_turno": None,
+  }
+  if u and u.get("confirmado_por") and estado == "adentro":
+    q = supabase.table("staff").select("nombre").eq("id", u["confirmado_por"]).limit(1).execute().data
+    out["confirmo"] = (q[0].get("nombre") or "").strip().split(" ")[0] if q else None
+
+  if coach and clases:
+    primera = _dt(clases[0]["horario"])
+    out["puede_desde"] = (primera - timedelta(minutes=VENTANA_ANTES_MIN)).isoformat()
+    out["termina"] = max(_dt(c["horario"]) + timedelta(minutes=c["duracion"]) for c in clases).isoformat()
+  elif not coach and bloques:
+    out["turno"] = {"entrada": bloques[0][0], "salida": bloques[-1][1]}
+    out["puede_desde"] = (_hora_hoy(bloques[0][0]) - timedelta(minutes=VENTANA_TURNO_MIN)).isoformat()
+    out["termina"] = _hora_hoy(bloques[-1][1]).isoformat()
+  elif not coach and suc_id:
+    out["proximo_turno"] = _proximo_turno(s["id"], suc_id)
+
+  # Gerencia: cómo va su sucursal hoy
+  if gerencia and suc_id:
+    por_confirmar = supabase.table("checadas").select("id", count="exact", head=True)\
+      .eq("sucursal_id", suc_id).eq("estado", "pendiente").gte("registrado_at", ini.isoformat()).execute().count or 0
+    n_clases = supabase.table("clases").select("id", count="exact", head=True).eq("sucursal_id", suc_id)\
+      .gte("horario", ini.isoformat()).lt("horario", fin.isoformat()).neq("estado", "Cancelada").execute().count or 0
+    out["sucursal_hoy"] = {"adentro": len(_adentro_hoy(suc_id)), "por_confirmar": por_confirmar, "clases": n_clases}
+  return out
 
 
 class CorreoStaff(BaseModel):
