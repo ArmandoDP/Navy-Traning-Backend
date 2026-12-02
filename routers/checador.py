@@ -111,7 +111,7 @@ def _staff(request: Request) -> dict:
   if not usuario:
     raise HTTPException(status_code=401, detail="Tu sesión venció. Vuelve a iniciar sesión.")
 
-  sel = "id, nombre, primer_apellido, email, tipo, rol, nivel, tipo_pago, estatus, dias_laborales, sucursal_asignada_id, supabase_user_id"
+  sel = "id, nombre, primer_apellido, segundo_apellido, email, telefono, tipo, rol, nivel, tipo_pago, estatus, dias_laborales, sucursal_asignada_id, supabase_user_id"
   filas = supabase.table("staff").select(sel).eq("supabase_user_id", usuario.id).limit(1).execute().data
   if not filas and usuario.email:
     filas = supabase.table("staff").select(sel).ilike("email", usuario.email.strip()).limit(1).execute().data
@@ -822,6 +822,8 @@ async def mi_dia(request: Request):
     out["termina"] = _hora_hoy(bloques[-1][1]).isoformat()
   elif not coach and suc_id:
     out["proximo_turno"] = _proximo_turno(s["id"], suc_id)
+  elif coach:
+    out["proxima_clase"] = _proxima_clase(s["id"])
 
   # Gerencia: cómo va su sucursal hoy
   if gerencia and suc_id:
@@ -831,6 +833,26 @@ async def mi_dia(request: Request):
       .gte("horario", ini.isoformat()).lt("horario", fin.isoformat()).neq("estado", "Cancelada").execute().count or 0
     out["sucursal_hoy"] = {"adentro": len(_adentro_hoy(suc_id)), "por_confirmar": por_confirmar, "clases": n_clases}
   return out
+
+
+DIAS_ES  = ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"]
+MESES_ES = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"]
+
+
+def _proxima_clase(staff_id: str) -> dict | None:
+  """La siguiente clase que imparte el coach (para su día libre): cuándo, cuál y dónde."""
+  r = supabase.table("clases").select("nombre_clase, horario, sucursales(nombre)")\
+    .eq("coach_id", staff_id).gt("horario", _ahora().isoformat()).neq("estado", "Cancelada")\
+    .order("horario").limit(1).execute().data
+  if not r:
+    return None
+  c = r[0]
+  d = _dt(c["horario"]).astimezone(CDMX)
+  manana = (_ahora().astimezone(CDMX).date() + timedelta(days=1)) == d.date()
+  dia = "Mañana" if manana else f"{DIAS_ES[d.weekday()].capitalize()} {d.day} de {MESES_ES[d.month - 1]}"
+  h = d.strftime("%I:%M").lstrip("0") + (" a.m." if d.hour < 12 else " p.m.")
+  return {"cuando": f"{dia} · {h}", "nombre": (c.get("nombre_clase") or "").strip(),
+          "sucursal": (c.get("sucursales") or {}).get("nombre")}
 
 
 class CorreoStaff(BaseModel):
@@ -849,12 +871,34 @@ async def es_staff(body: CorreoStaff):
 
 @router.get("/soy-staff")
 async def soy_staff(request: Request):
-  """Para la app: ¿la sesión es de alguien del staff? Decide si se muestra el módulo del checador."""
+  """Para la app: ¿la sesión es de alguien del staff? Si no tiene perfil de cliente, se le crea (sin membresía),
+  para que vea la app completa como cualquier cliente: su Home con la tarjeta del checador, y si quiere, comprar."""
   try:
     s = _staff(request)
   except HTTPException:
     return {"staff": False}
+  _perfil_cliente(s)
   return {"staff": True, "nombre": s.get("nombre"), "coach": _es_coach(s)}
+
+
+def _perfil_cliente(s: dict):
+  """Perfil de cliente del staff (mismo correo). No es una membresía: es su perfil en la app."""
+  correo = (s.get("email") or "").strip().lower()
+  if not correo:
+    return
+  try:
+    if supabase.table("clientes").select("id").ilike("email", correo).limit(1).execute().data:
+      return
+    supabase.table("clientes").insert({
+      "nombre_completo": " ".join(x for x in [s.get("nombre"), s.get("primer_apellido"), s.get("segundo_apellido")] if x).strip() or correo,
+      "email":           correo,
+      "telefono":        s.get("telefono"),
+      "sucursal_id":     s.get("sucursal_asignada_id"),
+      "estatus":         "Activo",
+      "origen":          "Staff",
+    }).execute()
+  except Exception as e:
+    print("No se pudo crear el perfil de cliente del staff:", e)
 
 
 @router.get("/estado/{checada_id}")
