@@ -1,5 +1,7 @@
 from fastapi           import APIRouter, HTTPException
+from starlette.concurrency import run_in_threadpool
 from services.supabase import supabase
+import asyncio
 import httpx
 import os
 
@@ -47,15 +49,18 @@ async def sincronizar_cupos(clase_id: str) -> dict:
     - TotalPass -> slots = capacidad - reservas de OTROS canales
                    (TotalPass descuenta sus propias reservas en slotsInUse)
   """
-  clase_res = supabase.table("clases")\
-    .select("id, capacidad_max, sucursal_id, wellhub_slot_id, wellhub_class_id, totalpass_occurrence_uuid")\
-    .eq("id", clase_id).limit(1).execute()
+  # La librería de la base es síncrona: se pide fuera del hilo principal (y las dos lecturas a la vez)
+  # para que sincronizar no congele el resto de las peticiones del servidor.
+  clase_res, reservas_res = await asyncio.gather(
+    run_in_threadpool(lambda: supabase.table("clases")
+      .select("id, capacidad_max, sucursal_id, wellhub_slot_id, wellhub_class_id, totalpass_occurrence_uuid")
+      .eq("id", clase_id).limit(1).execute()),
+    run_in_threadpool(lambda: supabase.table("reservas").select("origen")
+      .eq("clase_id", clase_id).neq("estatus", "Cancelada").execute()),
+  )
   if not clase_res.data:
     return {"ok": False, "error": "Clase no encontrada"}
   clase = clase_res.data[0]
-
-  reservas_res = supabase.table("reservas").select("origen")\
-    .eq("clase_id", clase_id).neq("estatus", "Cancelada").execute()
   reservas  = reservas_res.data or []
   total     = len(reservas)
   tp        = sum(1 for r in reservas if (r.get("origen") or "") == "TotalPass")
@@ -72,9 +77,10 @@ async def sincronizar_cupos(clase_id: str) -> dict:
   }
 
   # 1. Supabase
-  supabase.table("clases").update({"espacios_ocupados": total}).eq("id", clase_id).execute()
-
-  cfg = config_sucursal(clase.get("sucursal_id"))
+  _, cfg = await asyncio.gather(
+    run_in_threadpool(lambda: supabase.table("clases").update({"espacios_ocupados": total}).eq("id", clase_id).execute()),
+    run_in_threadpool(config_sucursal, clase.get("sucursal_id")),
+  )
 
   async with httpx.AsyncClient(timeout=15.0) as client:
 

@@ -17,9 +17,11 @@ Registrar en main.py:
 """
 import asyncio
 import re
+import unicodedata
 from datetime import datetime, timezone
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
 from services.supabase import supabase
 from services.auth_app import staff_de_sesion
 from routers.sincronizacion import sincronizar_cupos
@@ -51,6 +53,17 @@ def _staff(request: Request) -> dict:
   if (s.get("rol") or "").lower() not in ROLES:
     raise HTTPException(status_code=403, detail="No tienes permiso para manejar lugares de Fitpass.")
   return s
+
+
+async def _contexto(request: Request, clase_id: str):
+  """Staff, clase y reservas de la clase, pedidos AL MISMO TIEMPO y fuera del hilo principal.
+  La librería de la base es síncrona: dentro de un `async def` cada consulta congelaba el servidor entero
+  mientras esperaba (y eran ~8 en fila), por eso apartar o asignar un lugar a veces tardaba muchísimo."""
+  return await asyncio.gather(
+    run_in_threadpool(_staff, request),
+    run_in_threadpool(_clase, clase_id),
+    run_in_threadpool(_activas, clase_id),
+  )
 
 
 def _clase(clase_id: str) -> dict:
@@ -120,7 +133,7 @@ class ApartarIn(BaseModel):
   spots: list[str] | None = None      # o CUÁLES apartar (ids de room_spots, los eligió el staff)
 
 
-async def _apartar_elegidos(body: ApartarIn, clase: dict, activas: list[dict]):
+def _apartar_elegidos(body: ApartarIn, clase: dict, activas: list[dict]):
   """Deja apartados (sin asignar) exactamente los lugares que eligió el staff. Los ya asignados a una persona no se tocan."""
   deseados = list(dict.fromkeys(body.spots or []))
   if len(deseados) > 50:
@@ -165,7 +178,6 @@ async def _apartar_elegidos(body: ApartarIn, clase: dict, activas: list[dict]):
   for r in a_quitar:
     supabase.table("reservas").update({"estatus": "Cancelada"}).eq("id", r["id"]).execute()
 
-  _sincronizar_en_segundo_plano(clase["id"])
   total = len(fitpass) - len(a_quitar) + len(a_agregar)
   return {"ok": True, "lugares": total, "movidos": mover}
 
@@ -178,9 +190,13 @@ class AgregarIn(BaseModel):
 @router.post("/agregar")
 async def agregar_lugar(body: AgregarIn, request: Request):
   """Aparta UN lugar más para Fitpass, el que eligió el staff en el mapa. No toca los demás apartados."""
-  _staff(request)
-  clase = _clase(body.clase_id)
-  activas = _activas(clase["id"])
+  _, clase, activas = await _contexto(request, body.clase_id)
+  await run_in_threadpool(_agregar_lugar, body, clase, activas)
+  _sincronizar_en_segundo_plano(clase["id"])
+  return {"ok": True}
+
+
+def _agregar_lugar(body: AgregarIn, clase: dict, activas: list[dict]):
   if not clase.get("room_id"):
     raise HTTPException(status_code=400, detail="Esta clase no tiene mapa de lugares.")
   ocupadas = [r for r in activas if not r.get("lista_espera")]
@@ -193,8 +209,6 @@ async def agregar_lugar(body: AgregarIn, request: Request):
     "clase_id": clase["id"], "cliente_id": None, "estatus": "Confirmada", "origen": ORIGEN,
     "nombre_externo": ETIQUETA, "spot_id": body.spot_id,
   }]).execute()
-  _sincronizar_en_segundo_plano(clase["id"])
-  return {"ok": True}
 
 
 class SoltarIn(BaseModel):
@@ -204,7 +218,13 @@ class SoltarIn(BaseModel):
 @router.post("/soltar")
 async def soltar_lugar(body: SoltarIn, request: Request):
   """Suelta UN lugar apartado que todavía no tiene persona (vuelve a estar disponible para todos)."""
-  _staff(request)
+  await run_in_threadpool(_staff, request)
+  clase_id = await run_in_threadpool(_soltar_lugar, body)
+  _sincronizar_en_segundo_plano(clase_id)
+  return {"ok": True}
+
+
+def _soltar_lugar(body: SoltarIn) -> str:
   fila = supabase.table("reservas").select("id, clase_id, cliente_id, origen, estatus").eq("id", body.reserva_id).limit(1).execute().data
   if not fila or (fila[0].get("origen") or "") != ORIGEN or fila[0]["estatus"] == "Cancelada":
     raise HTTPException(status_code=404, detail="Ese lugar de Fitpass ya no existe.")
@@ -212,17 +232,20 @@ async def soltar_lugar(body: SoltarIn, request: Request):
     raise HTTPException(status_code=400, detail="Ese lugar ya tiene a una persona asignada: primero quítale el lugar.")
   _clase(fila[0]["clase_id"])
   supabase.table("reservas").update({"estatus": "Cancelada"}).eq("id", body.reserva_id).execute()
-  _sincronizar_en_segundo_plano(fila[0]["clase_id"])
-  return {"ok": True}
+  return fila[0]["clase_id"]
 
 
 @router.post("/apartar")
 async def apartar(body: ApartarIn, request: Request):
-  _staff(request)
-  clase = _clase(body.clase_id)
-  activas = _activas(clase["id"])
+  _, clase, activas = await _contexto(request, body.clase_id)
+  resultado = await run_in_threadpool(_apartar, body, clase, activas)
+  _sincronizar_en_segundo_plano(clase["id"])
+  return resultado
+
+
+def _apartar(body: ApartarIn, clase: dict, activas: list[dict]):
   if body.spots is not None:
-    return await _apartar_elegidos(body, clase, activas)
+    return _apartar_elegidos(body, clase, activas)
   if body.lugares is None or body.lugares < 0 or body.lugares > 50:
     raise HTTPException(status_code=400, detail="Número de lugares inválido.")
   fitpass = [r for r in activas if (r.get("origen") or "") == ORIGEN]
@@ -249,7 +272,6 @@ async def apartar(body: ApartarIn, request: Request):
     for r in sorted(libres_fp, key=lambda x: x["created_at"], reverse=True)[:quitar]:
       supabase.table("reservas").update({"estatus": "Cancelada"}).eq("id", r["id"]).execute()
 
-  _sincronizar_en_segundo_plano(clase["id"])
   return {"ok": True, "lugares": body.lugares}
 
 
@@ -274,32 +296,48 @@ def _cliente_fitpass(body: AsignarIn, clase: dict) -> dict:
     return c[0]
   nombre = (body.nombre or "").strip()
   tel = re.sub(r"\D", "", body.telefono or "")
-  email = (body.email or "").strip().lower() or None
+  # Correo sin espacios ni caracteres invisibles (al copiar y pegar suelen colarse y luego no coincide)
+  email = re.sub(r"[\s​-‏‪-‮⁠﻿]", "", unicodedata.normalize("NFKC", body.email or "")).lower()
   if len(nombre) < 3:
     raise HTTPException(status_code=400, detail="Escribe su nombre.")
-  if len(tel) < 10:
-    raise HTTPException(status_code=400, detail="Escribe un teléfono de 10 dígitos.")
-  if email and not re.match(r"^[^\s@]+@[^\s@]+\.[^\s@]+$", email):
+  # El correo es lo que identifica a la persona (y a donde llegará su confirmación); el teléfono es opcional
+  if not email:
+    raise HTTPException(status_code=400, detail="Escribe su correo.")
+  if not re.match(r"^[^\s@]+@[^\s@]+\.[^\s@]+$", email):
     raise HTTPException(status_code=400, detail="El correo no es válido.")
-  # ¿Ya existe? (por correo o por teléfono)
-  if email:
-    ya = supabase.table("clientes").select("id, nombre_completo, email").ilike("email", email).limit(1).execute().data
-    if ya:
-      return ya[0]
-  ya = supabase.table("clientes").select("id, nombre_completo, email, telefono").ilike("telefono", f"%{tel[-10:]}").limit(1).execute().data
+  if tel and len(tel) < 10:
+    raise HTTPException(status_code=400, detail="El teléfono debe tener 10 dígitos (o déjalo vacío).")
+  # ¿Ya existe? Por correo (sin tratar _ o % del correo como comodines) y, si dio teléfono, por teléfono
+  correo_exacto = email.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+  ya = supabase.table("clientes").select("id, nombre_completo, email").ilike("email", correo_exacto).limit(1).execute().data
   if ya:
     return ya[0]
-  nuevo = supabase.table("clientes").insert({
-    "nombre_completo": nombre, "telefono": tel[-10:], "email": email, "estatus": "Activo", "plan": "Fitpass",
+  if tel:
+    ya = supabase.table("clientes").select("id, nombre_completo, email, telefono").ilike("telefono", f"%{tel[-10:]}").limit(1).execute().data
+    if ya:
+      return ya[0]
+  nuevo_cliente = {
+    "nombre_completo": nombre, "telefono": tel[-10:] if tel else None, "email": email, "estatus": "Activo", "plan": "Fitpass",
     "origen": ORIGEN, "origen_detalle": f"Fitpass{f' · código {body.codigo.strip()}' if (body.codigo or '').strip() else ''}",
     "sucursal_id": clase.get("sucursal_id"),
-  }).execute().data
+  }
+  try:
+    nuevo = supabase.table("clientes").insert(nuevo_cliente).execute().data
+  except Exception:
+    if tel:
+      raise
+    # Por si la base exige un teléfono (no nulo): se guarda vacío en lugar de inventar uno
+    nuevo = supabase.table("clientes").insert({**nuevo_cliente, "telefono": ""}).execute().data
   return nuevo[0]
 
 
 @router.post("/asignar")
 async def asignar(body: AsignarIn, request: Request):
-  s = _staff(request)
+  s = await run_in_threadpool(_staff, request)
+  return await run_in_threadpool(_asignar, body, s)
+
+
+def _asignar(body: AsignarIn, s: dict):
   fila = supabase.table("reservas").select("id, clase_id, cliente_id, origen, estatus, spot_id").eq("id", body.reserva_id).limit(1).execute().data
   if not fila or (fila[0].get("origen") or "") != ORIGEN or fila[0]["estatus"] == "Cancelada":
     raise HTTPException(status_code=404, detail="Ese lugar de Fitpass ya no existe.")
@@ -355,7 +393,11 @@ class DesasignarIn(BaseModel):
 
 @router.post("/desasignar")
 async def desasignar(body: DesasignarIn, request: Request):
-  _staff(request)
+  await run_in_threadpool(_staff, request)
+  return await run_in_threadpool(_desasignar, body)
+
+
+def _desasignar(body: DesasignarIn):
   fila = supabase.table("reservas").select("id, clase_id, cliente_id, origen").eq("id", body.reserva_id).limit(1).execute().data
   if not fila or (fila[0].get("origen") or "") != ORIGEN or not fila[0].get("cliente_id"):
     raise HTTPException(status_code=400, detail="Ese lugar no está asignado.")
