@@ -814,6 +814,19 @@ async def mi_dia(request: Request):
   elif coach:
     out["proxima_clase"] = _proxima_clase(s["id"])
 
+  # Sus números de la quincena (para las pastillitas de la tarjeta del Home)
+  try:
+    if coach:
+      ini_q, fin_q = _quincena()
+      dadas = supabase.table("clases_impartidas").select("id", count="exact", head=True)\
+        .eq("coach_id", s["id"]).eq("estado", "impartida")\
+        .gte("horario", ini_q.isoformat()).lt("horario", fin_q.isoformat()).execute().count or 0
+      out["quincena"] = {"clases": dadas}
+    else:
+      out["quincena"] = _quincena_staff(s["id"])
+  except Exception as e:
+    print("mi-dia: no se pudo calcular la quincena:", e)
+
   # Gerencia: cómo va su sucursal hoy
   if gerencia and suc_id:
     por_confirmar = 0                      # ya no hay entradas por confirmar
