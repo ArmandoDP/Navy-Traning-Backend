@@ -17,6 +17,9 @@ LISTAS = {
   "muestras":       "Clases muestra",
   "visitas":        "Visitas",
   "ingresos":       "Ingresos",
+  "cohorte":        "Entraron ese mes",
+  "renovaciones":   "Planes que terminaron",
+  "paquete":        "Quién lo compró",
 }
 
 
