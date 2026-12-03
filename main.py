@@ -11,6 +11,7 @@ from routers.totalpass_booking import reintentar_totalpass_pendientes
 from routers.staff_admin import router as staff_admin_router
 from routers.cambio_coach import router as cambio_coach_router
 from routers.fitpass import router as fitpass_router
+from routers.reserva_directa import router as reserva_directa_router
 from routers.metricas import router as metricas_router
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from services.pausas import reanudar_pausas_vencidas
@@ -89,6 +90,7 @@ app.include_router(confirmar_reserva.router)                               # sin
 app.include_router(staff_admin_router, prefix="/staff-admin")
 app.include_router(cambio_coach_router, prefix="/cambio-coach")
 app.include_router(fitpass_router, prefix="/fitpass")
+app.include_router(reserva_directa_router, prefix="/reserva-directa")   # lugar apartado con nota, sin cliente
 app.include_router(metricas_router, prefix="/metricas")                     # números de los tableros y sus listas
 
 # Scheduler (horas en UTC: CDMX = UTC-6)
