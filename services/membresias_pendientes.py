@@ -24,8 +24,12 @@ async def sincronizar_stripe_membresias():
     .eq("stripe_sincronizada", False).eq("estatus", "Activa")\
     .not_.is_("stripe_subscription_id", "null").limit(50).execute()
   for m in (r.data or []):
-    fin = _ts(m["fecha_fin"])
     try:
+      # Sin fecha de fin no hay nada que mover en Stripe: se marca y se sigue con las demás
+      if not m.get("fecha_fin"):
+        supabase.table("membresias").update({"stripe_sincronizada": True}).eq("id", m["id"]).execute()
+        continue
+      fin = _ts(m["fecha_fin"])
       if fin > datetime.now(timezone.utc).timestamp() + 3600:
         with usar_cuenta(m.get("stripe_cuenta")):
           stripe.Subscription.modify(m["stripe_subscription_id"], trial_end=fin, proration_behavior="none")
