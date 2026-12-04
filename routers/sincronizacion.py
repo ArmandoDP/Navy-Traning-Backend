@@ -53,7 +53,7 @@ async def sincronizar_cupos(clase_id: str) -> dict:
   # para que sincronizar no congele el resto de las peticiones del servidor.
   clase_res, reservas_res = await asyncio.gather(
     run_in_threadpool(lambda: supabase.table("clases")
-      .select("id, capacidad_max, sucursal_id, wellhub_slot_id, wellhub_class_id, totalpass_occurrence_uuid")
+      .select("id, capacidad_max, espacios_ocupados, sucursal_id, wellhub_slot_id, wellhub_class_id, totalpass_occurrence_uuid")
       .eq("id", clase_id).limit(1).execute()),
     run_in_threadpool(lambda: supabase.table("reservas").select("origen")
       .eq("clase_id", clase_id).neq("estatus", "Cancelada").execute()),
@@ -76,11 +76,12 @@ async def sincronizar_cupos(clase_id: str) -> dict:
     "otros":     otros,
   }
 
-  # 1. Supabase
-  _, cfg = await asyncio.gather(
-    run_in_threadpool(lambda: supabase.table("clases").update({"espacios_ocupados": total}).eq("id", clase_id).execute()),
-    run_in_threadpool(config_sucursal, clase.get("sucursal_id")),
-  )
+  # 1. Supabase: solo si cambió (la base ya lo mantiene con un trigger; reescribirlo igual
+  #    generaba miles de escrituras y avisos en vivo a todas las pantallas)
+  async def _guardar():
+    if clase.get("espacios_ocupados") != total:
+      await run_in_threadpool(lambda: supabase.table("clases").update({"espacios_ocupados": total}).eq("id", clase_id).execute())
+  _, cfg = await asyncio.gather(_guardar(), run_in_threadpool(config_sucursal, clase.get("sucursal_id")))
 
   async with httpx.AsyncClient(timeout=15.0) as client:
 

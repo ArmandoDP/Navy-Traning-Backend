@@ -212,6 +212,16 @@ def _adentro_hoy(sucursal_id: str) -> dict[str, dict]:
   return adentro
 
 
+def _reservas_por_clase(ids: list[str]) -> dict[str, int]:
+  """Reservas activas (sin lista de espera) de varias clases en UNA consulta, en vez de una por clase."""
+  cuenta: dict[str, int] = {}
+  for i in range(0, len(ids), 150):
+    for r in supabase.table("reservas").select("clase_id").in_("clase_id", ids[i:i + 150])\
+        .neq("estatus", "Cancelada").eq("lista_espera", False).execute().data or []:
+      cuenta[r["clase_id"]] = cuenta.get(r["clase_id"], 0) + 1
+  return cuenta
+
+
 def _sucursal_hoy(sucursal_id: str) -> list[dict]:
   """Para la pantalla del staff: las clases de hoy, su coach y si ya llegó."""
   ini, fin = _dia_cdmx()
@@ -220,12 +230,12 @@ def _sucursal_hoy(sucursal_id: str) -> list[dict]:
     .eq("sucursal_id", sucursal_id).gte("horario", ini.isoformat()).lt("horario", fin.isoformat())\
     .neq("estado", "Cancelada").order("horario").execute().data or []
   adentro = _adentro_hoy(sucursal_id)
+  cuenta = _reservas_por_clase([c["id"] for c in clases])
   out = []
   for c in clases:
     if "open gym" in (c.get("nombre_clase") or "").lower():
       continue
-    n = supabase.table("reservas").select("id", count="exact", head=True)\
-      .eq("clase_id", c["id"]).neq("estatus", "Cancelada").eq("lista_espera", False).execute().count or 0
+    n = cuenta.get(c["id"], 0)
     out.append({
       "id": c["id"], "nombre": (c.get("nombre_clase") or "").strip(), "horario": c["horario"],
       "duracion": c.get("duracion_minutos") or 60, "cupo": c.get("capacidad_max") or 0, "reservas": n,
@@ -485,6 +495,7 @@ async def tablero(sucursal_id: str, request: Request):
     .eq("sucursal_id", sucursal_id).gte("horario", ini.isoformat()).lt("horario", fin.isoformat())\
     .neq("estado", "Cancelada").order("horario").execute().data or []
   lista, alertas, terminadas = [], [], 0
+  cuenta = _reservas_por_clase([c["id"] for c in clases])
   for c in clases:
     if "open gym" in (c.get("nombre_clase") or "").lower():
       continue
@@ -504,8 +515,7 @@ async def tablero(sucursal_id: str, request: Request):
       estado_c = "no_ha_llegado"
     else:
       estado_c = "mas_tarde"
-    reservas = supabase.table("reservas").select("id", count="exact", head=True)\
-      .eq("clase_id", c["id"]).neq("estatus", "Cancelada").eq("lista_espera", False).execute().count or 0
+    reservas = cuenta.get(c["id"], 0)
     item = {"id": c["id"], "nombre": (c.get("nombre_clase") or "").strip(), "horario": c["horario"],
             "duracion": c.get("duracion_minutos") or 60, "cupo": c.get("capacidad_max") or 0,
             "reservas": reservas, "coach": coach, "estado": estado_c}
@@ -1127,7 +1137,7 @@ async def generar_clases_impartidas():
   existentes = {}
   ids = [c["id"] for c in listas]
   for i in range(0, len(ids), 200):
-    for f in supabase.table("clases_impartidas").select("clase_id, estado, resuelto_por")\
+    for f in supabase.table("clases_impartidas").select("clase_id, estado, motivo_estado, resuelto_por")\
         .in_("clase_id", ids[i:i + 200]).execute().data or []:
       existentes[f["clase_id"]] = f
 
@@ -1138,7 +1148,8 @@ async def generar_clases_impartidas():
       continue                                               # congelada
     try:
       fila = _evaluar_clase(c)
-      if prev and prev["estado"] == fila["estado"] == "no_aplica":
+      # Sin cambios: no se vuelve a escribir (antes se reescribían cada 10 min → miles de updates al día)
+      if prev and prev["estado"] == fila.get("estado") and (prev.get("motivo_estado") or None) == (fila.get("motivo_estado") or None):
         continue
       supabase.table("clases_impartidas").upsert(fila, on_conflict="clase_id").execute()
       n += 1
