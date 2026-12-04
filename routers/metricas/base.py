@@ -19,6 +19,8 @@ METAS = {
   "retencion_90": {"verde": 75, "rojo": 65, "menor": False},
   "nomina_pct": {"verde": 35, "rojo": 45, "menor": True},
   "no_show":    {"verde": 6,  "rojo": 10, "menor": True},
+  "checaron":   {"verde": 95, "rojo": 80, "menor": False},   # % de clases en que el coach sí checó
+  "margen":     {"verde": 40, "rojo": 25, "menor": False},   # resultado ÷ ingresos (sin renta ni servicios)
 }
 
 
