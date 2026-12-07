@@ -1,13 +1,13 @@
 # services/stripe_service.py
 # Todo lo que habla con la API de Stripe.
-import os
+import os, hmac, hashlib, base64
 import stripe
 from services.stripe_cuentas import (   # una cuenta de Stripe por sucursal (debe ir antes de usar stripe)
   PRINCIPAL, con_cuenta, cuenta_actual, cuenta_de_sucursal, cuenta_de_cliente,
   customer_guardado, guardar_customer, publicable,
 )
 from services import promociones as promos
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from services.supabase          import supabase
 from services.stripe_activacion import _uno, membresia_activa, marcar_penalizacion_pagada, CDMX
 
@@ -547,3 +547,68 @@ def desactivar_link(link_id: str):
     raise ValueError("Link no encontrado")
   stripe.PaymentLink.modify(fila["stripe_payment_link_id"], active=False)
   supabase.table("links_pago").update({"activo": False}).eq("id", link_id).execute()
+
+# ─── Registrar tarjeta con el primer cobro programado (migraciones y preventas) ─────────────────
+# Un link que NO cobra hoy: guarda la tarjeta y deja la suscripción con su primer cobro en la fecha indicada.
+# El link es de nuestro backend (/stripe/registrar-tarjeta/<token>) y abre un Checkout nuevo cada vez que se
+# toca, así nunca caduca. El token va firmado: nadie puede cambiarle el cliente, el paquete ni la fecha.
+BACKEND_URL = os.getenv("BACKEND_PUBLIC_URL", "https://navy-traning-backend-production.up.railway.app")
+_SECRETO = (os.getenv("COMPROBANTE_SECRET") or os.getenv("SUPABASE_SERVICE_ROLE_KEY") or os.getenv("SUPABASE_KEY") or "navy").encode()
+
+
+def _b64(b: bytes) -> str:
+  return base64.urlsafe_b64encode(b).decode().rstrip("=")
+
+
+def link_tarjeta(cliente_id: str, paquete_id: str, primer_cobro: date, cuenta: str, sucursal_id: str) -> str:
+  datos = "|".join([cliente_id, paquete_id, primer_cobro.isoformat(), cuenta, sucursal_id])
+  firma = hmac.new(_SECRETO, datos.encode(), hashlib.sha256).digest()[:16]
+  return f"{BACKEND_URL}/stripe/registrar-tarjeta/{_b64(datos.encode())}.{_b64(firma)}"
+
+
+def leer_link_tarjeta(token: str) -> dict | None:
+  try:
+    d64, f64 = token.split(".", 1)
+    datos = base64.urlsafe_b64decode(d64 + "=" * (-len(d64) % 4))
+    firma = base64.urlsafe_b64decode(f64 + "=" * (-len(f64) % 4))
+    if not hmac.compare_digest(firma, hmac.new(_SECRETO, datos, hashlib.sha256).digest()[:16]):
+      return None
+    cliente_id, paquete_id, fecha, cuenta, sucursal_id = datos.decode().split("|")
+    return {"cliente_id": cliente_id, "paquete_id": paquete_id, "primer_cobro": date.fromisoformat(fecha),
+            "cuenta": cuenta, "sucursal_id": sucursal_id}
+  except Exception:
+    return None
+
+
+def checkout_programado(cliente_id: str, paquete_id: str, primer_cobro: date, sucursal_id: str,
+                        origen: str = "migracion") -> str:
+  """Checkout de suscripción SIN cobro hoy (trial hasta el primer cobro). Corre en la cuenta en curso.
+  Regresa la URL de Stripe. ValueError si ya quedó registrada."""
+  paq = _uno("paquetes", "id, nombre, precio, vigencia_dias, es_recurrente", id=paquete_id)
+  if not paq:
+    raise ValueError("Este plan ya no existe. Escríbenos por WhatsApp.")
+  monto = precio_paquete(paq, sucursal_id)
+  if monto <= 0:
+    raise ValueError("El plan no tiene precio en esta sucursal. Escríbenos por WhatsApp.")
+  customer = get_or_create_customer(cliente_id)
+  for sub in stripe.Subscription.list(customer=customer, status="all", limit=20).data:
+    if sub.status in ("active", "trialing", "past_due") and (sub.metadata or {}).get("paquete_id") == paquete_id:
+      raise ValueError("¡Listo! Tu tarjeta ya está registrada. No tienes que hacer nada más.")
+  inicio = datetime.combine(primer_cobro, time(9, 0), tzinfo=CDMX)
+  if inicio - datetime.now(timezone.utc) < timedelta(hours=49):
+    raise ValueError("Este link ya no está vigente. Escríbenos por WhatsApp.")
+  meta = _meta({"tipo": "paquete", "cliente_id": cliente_id, "paquete_id": paquete_id, "sucursal_id": sucursal_id,
+                "origen": origen, "monto": monto, "primer_cobro": primer_cobro.isoformat()})
+  fecha_txt = f"{primer_cobro.day} de {['enero','febrero','marzo','abril','mayo','junio','julio','agosto','septiembre','octubre','noviembre','diciembre'][primer_cobro.month - 1]} de {primer_cobro.year}"
+  s = stripe.checkout.Session.create(
+    mode="subscription", customer=customer, client_reference_id=cliente_id,
+    line_items=[{"price_data": {"currency": "mxn", "unit_amount": centavos(monto), "product": _producto(paq),
+                                "recurring": intervalo(paq.get("vigencia_dias") or 30)}, "quantity": 1}],
+    subscription_data={"trial_end": int(inicio.timestamp()), "metadata": meta,
+                       "description": f"{paq['nombre']} — Navy Training Center"},
+    payment_method_collection="always", metadata=meta, locale="es",
+    custom_text={"submit": {"message": f"Hoy no se te cobra nada. Tu primer cobro será el {fecha_txt}."}},
+    success_url=f"{FRONTEND_URL}/pago/completado?session_id={{CHECKOUT_SESSION_ID}}&canal=tarjeta",
+    cancel_url=f"{FRONTEND_URL}/pago/cancelado?canal=tarjeta",
+  )
+  return s.url

@@ -3,6 +3,7 @@ import os
 import stripe
 from datetime import date, datetime, timedelta, timezone
 from fastapi  import APIRouter, HTTPException, Request
+from fastapi.responses import RedirectResponse, HTMLResponse
 from services.supabase   import supabase
 from services.auth_app   import autorizar_cliente, staff_de_sesion
 from services.email      import enviar_comprobante_compra
@@ -361,6 +362,53 @@ async def estado_sesion(session_id: str, cuenta: str | None = None):
   return {"estado": "abierta" if s.status == "open" else "fallido", "monto": monto}
 
 
+# ─── Link para registrar tarjeta sin cobrar hoy (migraciones / preventas) ─────
+def _pagina(titulo: str, texto: str) -> str:
+  return f"""<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Navy Training Center</title></head><body style="margin:0;font-family:system-ui,sans-serif;background:#F4F5F7;display:grid;place-items:center;min-height:100vh">
+<div style="max-width:420px;margin:24px;background:#fff;border-radius:20px;padding:32px;text-align:center;box-shadow:0 10px 30px rgba(0,0,0,.08)">
+<p style="font-weight:900;letter-spacing:.2em;color:#171B24;margin:0 0 16px">NAVY</p>
+<h1 style="font-size:22px;color:#171B24;margin:0 0 10px">{titulo}</h1><p style="color:#4B5563;line-height:1.5;margin:0">{texto}</p></div></body></html>"""
+
+
+@router.get("/registrar-tarjeta/{token}")
+async def registrar_tarjeta(token: str):
+  """Abre un Checkout que solo guarda la tarjeta y programa el primer cobro (no cobra hoy)."""
+  d = ss.leer_link_tarjeta(token)
+  if not d or d["cuenta"] not in CUENTAS:
+    return HTMLResponse(_pagina("Link no válido", "Revisa que lo hayas copiado completo o escríbenos por WhatsApp."), status_code=400)
+  try:
+    with usar_cuenta(d["cuenta"]):
+      url = ss.checkout_programado(d["cliente_id"], d["paquete_id"], d["primer_cobro"], d["sucursal_id"])
+  except ValueError as e:
+    return HTMLResponse(_pagina("Navy Training Center", str(e)))
+  except Exception as e:
+    print("registrar-tarjeta:", repr(e))
+    return HTMLResponse(_pagina("Algo salió mal", "No pudimos abrir el registro de tu tarjeta. Intenta en unos minutos o escríbenos por WhatsApp."), status_code=500)
+  return RedirectResponse(url, status_code=303)
+
+
+def _cancelar_en_otras_cuentas(cliente_id: str, cuenta_nueva: str):
+  """Migración: cuando ya quedó su suscripción en la cuenta nueva, se cancela la vieja (Condesa) sin cobrar ni
+  reembolsar, y se borran sus facturas en borrador."""
+  if normal(cuenta_nueva) == PRINCIPAL:
+    return
+  cli = _uno("clientes", "id, email, stripe_customer_id", id=cliente_id) or {}
+  with usar_cuenta(PRINCIPAL):
+    ids = {cli.get("stripe_customer_id")}
+    if cli.get("email"):
+      ids |= {c.id for c in stripe.Customer.list(email=cli["email"], limit=10).data}
+    for cus in filter(None, ids):
+      for sub in stripe.Subscription.list(customer=cus, status="all", limit=20).data:
+        dueno = (sub.metadata or {}).get("cliente_id")
+        if sub.status in ("canceled", "incomplete_expired") or (dueno and dueno != cliente_id):
+          continue
+        for inv in stripe.Invoice.list(subscription=sub.id, status="draft", limit=20).data:
+          stripe.Invoice.delete(inv.id)
+        stripe.Subscription.cancel(sub.id, invoice_now=False, prorate=False)
+        print(f"🗑  Migración: cancelada en Condesa {sub.id} de {cli.get('email')}")
+
+
 # ─── Webhook: la única fuente de verdad ──────────────────────────────────────
 @router.post("/webhook")
 async def webhook(request: Request):
@@ -411,6 +459,11 @@ async def _procesar(event):
     s = stripe.checkout.Session.retrieve(obj["id"], expand=["payment_intent.latest_charge"])
     meta = dict(s.metadata or {})
     if s.get("payment_link") and not meta.get("cliente_id"):
+      # Link de pago que nadie terminó de pagar (expiró o falló): no hay cliente que crear ni nada que registrar.
+      # Antes intentaba dar de alta a un cliente sin correo, tronaba con 500 y Stripe lo reintentaba por días.
+      if tipo in ("checkout.session.expired", "checkout.session.async_payment_failed"):
+        print(f"ℹ️ Link de pago sin terminar ({tipo}) {s.id}: se ignora")
+        return
       meta = await _meta_desde_link(s, contar_uso=(tipo == "checkout.session.completed"))
 
     # Cobro enviado desde recepción: queda como pagado (recepción lo ve en vivo)
@@ -516,9 +569,18 @@ async def _suscripcion_creada(s, meta):
   if sub.status == "trialing":
     # Ya tenía plan activo: la suscripción cubre la siguiente renovación
     memb = membresia_activa(cliente_id)
+    if not memb and meta.get("paquete_id"):
+      # Preventa: su membresía todavía no arranca (pausada hasta la apertura)
+      memb = (supabase.table("membresias").select("id").eq("cliente_id", cliente_id).eq("paquete_id", meta["paquete_id"])
+              .neq("estatus", "Cancelada").order("fecha_fin", desc=True).limit(1).execute().data or [None])[0]
     if memb:
       supabase.table("membresias").update({"stripe_subscription_id": sub.id, "renovacion_cancelada": False, "stripe_cuenta": cuenta_actual()})\
         .eq("id", memb["id"]).execute()
+    if meta.get("origen") == "migracion":
+      try:
+        _cancelar_en_otras_cuentas(cliente_id, cuenta_actual())
+      except Exception as e:
+        print(f"⚠️ Migración {cliente_id}: no se pudo cancelar la suscripción vieja: {e!r}")
     inicio = datetime.fromtimestamp(sub.trial_end, CDMX).strftime("%d/%m/%Y")
     await push_cliente(cliente_id, "🔄 ¡Listo! Renovación activada",
       f"Tu plan se renovará automáticamente el {inicio}. No se te cobra nada hoy.", {"tipo": "renovacion_activada"})
