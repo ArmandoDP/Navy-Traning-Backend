@@ -1,4 +1,5 @@
 """routers/metricas/base.py — lo común: quién puede ver qué, el periodo, las metas y la llamada a la base."""
+import threading
 import time
 from datetime import date, datetime, timedelta, timezone
 from fastapi import HTTPException, Request
@@ -91,7 +92,11 @@ def quien(request: Request, sucursal_id: str | None) -> dict:
   return s
 
 
-CACHE_SEG = 60
+# Cada resultado se guarda 5 min. Los tableros en Global (lo que más tarda en calcularse) se recalculan
+# solos cada 4 min en segundo plano, así que la primera persona que los abre ya no espera.
+# Las rutas son "def" (no "async def"): FastAPI las corre aparte y el backend no se traba mientras calcula.
+CACHE_SEG = 300
+CALENTAR_CADA = 240
 _cache: dict[tuple, tuple[float, str, object]] = {}
 
 
@@ -133,3 +138,23 @@ def variacion(actual, anterior, minimo: float = 10) -> dict:
   if b < minimo:
     return {"tipo": "nuevo"} if a > 0 else {"tipo": "sin_dato"}
   return {"tipo": "pct", "valor": round((a - b) / b * 100, 1)}
+
+
+# ── Precalentar: Dashboard, Crecimiento, Operación y Finanzas en Global, periodo por default (30 días) ──
+def _calentar():
+  time.sleep(20)                                         # dejar que arranque el servidor
+  while True:
+    try:
+      d1, d2, a1, a2 = periodo("30d")
+      for f in ("metricas_dashboard", "metricas_operacion", "metricas_crecimiento", "metricas_finanzas"):
+        try:
+          rpc(f, fresco=True, p_desde=d1.isoformat(), p_hasta=d2.isoformat(),
+              p_suc=None, p_ant_desde=a1.isoformat(), p_ant_hasta=a2.isoformat())
+        except Exception as e:
+          print(f"⚠️ precalentar {f}: {e}")
+    except Exception as e:
+      print(f"⚠️ precalentar métricas: {e}")
+    time.sleep(CALENTAR_CADA)
+
+
+threading.Thread(target=_calentar, daemon=True, name="calentar-metricas").start()

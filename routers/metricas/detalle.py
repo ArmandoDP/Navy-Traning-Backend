@@ -33,7 +33,7 @@ EXTRA = {"clases", "no_show", "coach", "sin_checar", "pagos_metodo", "galley_pen
 
 
 @router.get("/detalle/{lista}")
-async def detalle(lista: str, request: Request, sucursal_id: str | None = None, extra: str | None = None,
+def detalle(lista: str, request: Request, sucursal_id: str | None = None, extra: str | None = None,
                   desde: str | None = None, hasta: str | None = None):
   if lista not in LISTAS:
     raise HTTPException(status_code=404, detail="Esa lista no existe.")

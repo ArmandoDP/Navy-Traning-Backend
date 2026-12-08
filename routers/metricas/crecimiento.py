@@ -11,7 +11,7 @@ def _pct(a, b):
 
 
 @router.get("/crecimiento")
-async def crecimiento(request: Request, sucursal_id: str | None = None,
+def crecimiento(request: Request, sucursal_id: str | None = None,
                       desde: str | None = None, hasta: str | None = None, fresco: bool = False):
   """?periodo=hoy|7d|30d (default)|mes|mes_anterior|3m|anio (o desde/hasta) &sucursal_id= (vacío = toda la red)"""
   quien(request, sucursal_id)

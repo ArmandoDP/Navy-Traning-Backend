@@ -18,7 +18,7 @@ def _con_semaforos(r: dict) -> dict:
 
 
 @router.get("/dashboard")
-async def dashboard(request: Request, sucursal_id: str | None = None,
+def dashboard(request: Request, sucursal_id: str | None = None,
                     desde: str | None = None, hasta: str | None = None, fresco: bool = False):
   """?periodo=hoy|7d|30d (default)|mes|mes_anterior|3m|anio (o desde/hasta) &sucursal_id= (vacío = toda la red)"""
   quien(request, sucursal_id)
