@@ -19,12 +19,12 @@ def get_place_api_key(sucursal_id: str) -> str:
   return res.data["totalpass_place_api_key"]
 
 
-async def get_booking_token(place_api_key: str, intentos: int = 3) -> str:
+async def get_booking_token(place_api_key: str, intentos: int = 3, espera: float = 15.0) -> str:
   """Token de TotalPass con reintentos: una falla momentánea ya no deja la reserva a medias."""
   ultimo = None
   for i in range(intentos):
     try:
-      async with httpx.AsyncClient(timeout=15.0) as client:
+      async with httpx.AsyncClient(timeout=espera) as client:
         res = await client.post(
           f"{BOOKING_BASE_URL}/partner/auth",
           json={
@@ -366,7 +366,8 @@ async def publicar_clase_totalpass(req: dict):
       raise HTTPException(status_code=400,
         detail="Esta clase ya empezó o ya pasó: TotalPass no permite publicar clases en el pasado.")
 
-    token = await get_booking_token(sucursal["totalpass_place_api_key"])
+    # Con tiempos cortos: si TotalPass no responde, el CRM recibe el motivo real antes de agotar su espera (45 s)
+    token = await get_booking_token(sucursal["totalpass_place_api_key"], intentos=2, espera=10.0)
 
     dt_cdmx = dt_utc - timedelta(hours=6)
     event_date = dt_cdmx.strftime("%Y-%m-%d")
@@ -382,7 +383,7 @@ async def publicar_clase_totalpass(req: dict):
 
     print(f"Publicando en TotalPass: {nombre} | {event_date} {start_time} | slots {slots_iniciales}")
 
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    async with httpx.AsyncClient(timeout=20.0) as client:
       res = await client.post(
         f"{BOOKING_BASE_URL}/partner/event-occurrence",
         headers={
@@ -437,8 +438,10 @@ async def publicar_clase_totalpass(req: dict):
 
   except HTTPException:
     raise
+  except httpx.TimeoutException:
+    raise HTTPException(status_code=504, detail="TotalPass no respondió a tiempo. Intenta de nuevo en unos minutos.")
   except Exception as e:
-    raise HTTPException(status_code=500, detail=str(e))
+    raise HTTPException(status_code=500, detail=str(e) or e.__class__.__name__)
 
 
 # Se mantiene por compatibilidad con código viejo; lo nuevo debe usar /sync/cupos

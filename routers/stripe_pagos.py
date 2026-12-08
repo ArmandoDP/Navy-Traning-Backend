@@ -13,7 +13,7 @@ from services.stripe_cuentas import (
 )
 from services.stripe_activacion import (
   _uno, CDMX, activar_paquete, marcar_penalizacion_pagada, registrar_oxxo_pendiente,
-  marcar_pago_fallido, push_cliente, correo_simple, membresia_activa, asegurar_cliente,
+  marcar_pago_fallido, push_cliente, correo_simple, membresia_activa, asegurar_cliente, nombre_sucursal,
 )
 
 router = APIRouter()
@@ -264,6 +264,7 @@ async def cobrar_tarjeta(request: Request):
     await enviar_comprobante_compra(
       email=cli.get("email"), nombre=cli.get("nombre_completo"), monto=monto,
       metodo_pago=res.get("metodo"), folio=fila_pago.get("folio") or (res.get("payment_intent_id") or "")[-12:].upper(), concepto=concepto,
+      sucursal_nombre=nombre_sucursal(cli.get("sucursal_id")),
     )
   except Exception as e:
     print("Error comprobante cargo directo:", e)
