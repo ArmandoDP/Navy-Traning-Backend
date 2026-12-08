@@ -21,7 +21,7 @@ def _ts(fecha: str) -> int:
 # ─── 1. Que Stripe cobre la renovación hasta que termine el periodo real ─────
 async def sincronizar_stripe_membresias():
   r = supabase.table("membresias").select("id, fecha_fin, stripe_subscription_id, stripe_cuenta")\
-    .eq("stripe_sincronizada", False).eq("estatus", "Activa")\
+    .eq("stripe_sincronizada", False).in_("estatus", ["Activa", "Pausada"])\
     .not_.is_("stripe_subscription_id", "null").limit(50).execute()
   for m in (r.data or []):
     try:

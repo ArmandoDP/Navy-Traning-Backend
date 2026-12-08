@@ -162,107 +162,98 @@ async def check_membresias_por_vencer():
         )
 
 async def check_no_shows():
-  """Corre cada hora — detecta clases terminadas con reservas sin check-in"""
-  from datetime import datetime, timezone, timedelta
-  
-  ahora = datetime.now(timezone.utc)
-  hace1h = ahora - timedelta(hours=1)
-  hace2h = ahora - timedelta(hours=4)
+  """Corre cada hora — cobra el No Show de las clases ya pasadas (regla: no llegó o canceló con menos de 12 h → cargo).
+  Cubre las reservas 'Confirmada' que nadie marcó y también las que recepción marcó a mano como 'No Show'
+  (antes esas nunca se cobraban). Una penalización por reserva: si ya existe (pendiente, pagada o condonada) no se repite."""
+  ahora   = datetime.now(timezone.utc)
+  hace1h  = ahora - timedelta(hours=1)
+  ventana = ahora - timedelta(hours=int(os.getenv("NOSHOW_VENTANA_HORAS", "24")))
+  # Estos canales cobran (o no) por su cuenta: TotalPass, Wellhub y Fitpass pagan la visita, no el cliente
+  ORIGENES_SIN_COBRO = {"wellhub", "totalpass", "fitpass", "directa", "clase muestra"}
 
-
-  # Clases que terminaron en la última hora
-  clases_res = supabase.table("clases")\
-    .select("id, nombre_clase, duracion_minutos, horario, sucursal_id")\
-    .eq("estado", "Activa")\
-    .lte("horario", hace1h.isoformat())\
-    .gte("horario", hace2h.isoformat())\
-    .execute()
-
+  clases_res = supabase.table("clases")    .select("id, nombre_clase, duracion_minutos, horario, sucursal_id")    .eq("estado", "Activa")    .lte("horario", hace1h.isoformat())    .gte("horario", ventana.isoformat())    .execute()
 
   for clase in (clases_res.data or []):
-    # Reservas confirmadas de esa clase
-    reservas_res = supabase.table("reservas")\
-      .select("id, cliente_id, clientes(paquete_id, paquetes(penalizacion_noshow, monto_penalizacion))")\
-      .eq("clase_id", clase["id"])\
-      .eq("estatus", "Confirmada")\
-      .execute()
-
+    try:
+      reservas_res = supabase.table("reservas")        .select("id, cliente_id, estatus, origen, membresia_id, clientes(paquete_id, paquetes(penalizacion_noshow, monto_penalizacion))")        .eq("clase_id", clase["id"])        .in_("estatus", ["Confirmada", "No Show"])        .execute()
+    except Exception as e:
+      print(f"no-show: no se pudo leer la clase {clase['id']}:", e)
+      continue
 
     for reserva in (reservas_res.data or []):
-      cliente_id = reserva["cliente_id"]
-      paquete    = reserva["clientes"]["paquetes"]
-
-      if not paquete or not paquete.get("penalizacion_noshow"):
-        continue
-
-      # Verificar si hizo check-in
-      checkin_res = supabase.table("asistencias")\
-        .select("id")\
-        .eq("cliente_id", cliente_id)\
-        .eq("clase_id", clase["id"])\
-        .maybe_single().execute()
-
-      if checkin_res and checkin_res.data:
-        continue  # Sí hizo check-in, no hay No Show
-
-      # Verificar si ya tiene penalización para esta reserva
-      ya_penalizado = supabase.table("penalizaciones_noshow")\
-        .select("id")\
-        .eq("reserva_id", reserva["id"])\
-        .maybe_single().execute()
-
-      if ya_penalizado and ya_penalizado.data:
-        continue # Ya fue penalizado
-
-      monto = paquete.get("monto_penalizacion") or 150
-
-      # Crear penalización
-      pen_res = supabase.table("penalizaciones_noshow").insert({
-        "cliente_id": cliente_id,
-        "reserva_id": reserva["id"],
-        "clase_id":   clase["id"],
-        "monto":      monto,
-        "estatus":    "Pendiente",
-      }).execute()
-
-      # Marcar reserva como No Show
-      supabase.table("reservas").update({ "estatus": "No Show" })\
-        .eq("id", reserva["id"]).execute()
-
-      # Push al cliente
-      tokens_res = supabase.table("push_tokens")\
-        .select("token").eq("cliente_id", cliente_id).execute()
-      tokens = [t["token"] for t in (tokens_res.data or [])]
-
-
-      
-      # Cobro automático a la tarjeta guardada
-      cobro = {"ok": False}
       try:
-        from services.stripe_service import cobrar_penalizacion_automatica
-        if pen_res.data:
-          cobro = await cobrar_penalizacion_automatica(pen_res.data[0]["id"])
+        await _procesar_no_show(clase, reserva, ORIGENES_SIN_COBRO)
       except Exception as e:
-        print(f"Error cobrando no-show automático: {e}")
+        # Un error en una reserva no debe detener a las demás
+        print(f"no-show: error en la reserva {reserva.get('id')}:", e)
 
-      if cobro.get("ok"):
-        await enviar_push(
-          tokens,
-          titulo="No Show cobrado",
-          cuerpo=f"No te presentaste a {clase['nombre_clase']}. Se cobraron ${monto} MXN a tu {cobro.get('metodo', 'tarjeta')}.",
-          data={ "tipo": "no_show_cobrado", "monto": monto }
-        )
-      else:
-        await enviar_push(
-          tokens,
-          titulo="⚠️ No Show registrado",
-          cuerpo=f"No te presentaste a {clase['nombre_clase']}. Tienes un cargo pendiente de ${monto} MXN. Entra a la app para pagarlo.",
-          data={ "tipo": "no_show", "monto": monto }
-        )
+    supabase.table("clases").update({ "estado_actual": "Finalizada" })      .eq("id", clase["id"]).neq("estado_actual", "Finalizada").execute()
 
-    # Al final del loop — marcar clase como Finalizada (solo si no lo estaba ya)
-    supabase.table("clases").update({ "estado_actual": "Finalizada" })\
-      .eq("id", clase["id"]).neq("estado_actual", "Finalizada").execute()
+
+async def _procesar_no_show(clase: dict, reserva: dict, origenes_sin_cobro: set):
+  cliente_id = reserva["cliente_id"]
+  if (reserva.get("origen") or "").strip().lower() in origenes_sin_cobro:
+    return
+
+  # El paquete que vale es el de la reserva; si no lo tiene, el actual del cliente
+  paquete = None
+  if reserva.get("membresia_id"):
+    m = supabase.table("membresias").select("paquetes(penalizacion_noshow, monto_penalizacion)")      .eq("id", reserva["membresia_id"]).limit(1).execute().data or []
+    paquete = (m[0].get("paquetes") if m else None)
+  if not paquete:
+    paquete = ((reserva.get("clientes") or {}).get("paquetes"))
+  if not paquete or not paquete.get("penalizacion_noshow"):
+    return
+
+  # Si hizo check-in, no hay No Show
+  if (supabase.table("asistencias").select("id").eq("cliente_id", cliente_id)
+        .eq("clase_id", clase["id"]).limit(1).execute().data):
+    return
+
+  # Una sola penalización por reserva
+  if (supabase.table("penalizaciones_noshow").select("id").eq("reserva_id", reserva["id"])
+        .limit(1).execute().data):
+    return
+
+  monto = paquete.get("monto_penalizacion") or 150
+  pen_res = supabase.table("penalizaciones_noshow").insert({
+    "cliente_id": cliente_id,
+    "reserva_id": reserva["id"],
+    "clase_id":   clase["id"],
+    "monto":      monto,
+    "estatus":    "Pendiente",
+  }).execute()
+
+  if reserva.get("estatus") != "No Show":
+    supabase.table("reservas").update({ "estatus": "No Show" }).eq("id", reserva["id"]).execute()
+
+  tokens = [t["token"] for t in (supabase.table("push_tokens").select("token")
+            .eq("cliente_id", cliente_id).execute().data or [])]
+
+  # Cobro automático a la tarjeta guardada
+  cobro = {"ok": False}
+  try:
+    from services.stripe_service import cobrar_penalizacion_automatica
+    if pen_res.data:
+      cobro = await cobrar_penalizacion_automatica(pen_res.data[0]["id"])
+  except Exception as e:
+    print(f"Error cobrando no-show automático: {e}")
+
+  if cobro.get("ok"):
+    await enviar_push(
+      tokens,
+      titulo="No Show cobrado",
+      cuerpo=f"No te presentaste a {clase['nombre_clase']}. Se cobraron ${monto} MXN a tu {cobro.get('metodo', 'tarjeta')}.",
+      data={ "tipo": "no_show_cobrado", "monto": monto }
+    )
+  else:
+    await enviar_push(
+      tokens,
+      titulo="⚠️ No Show registrado",
+      cuerpo=f"No te presentaste a {clase['nombre_clase']}. Tienes un cargo pendiente de ${monto} MXN. Entra a la app para pagarlo.",
+      data={ "tipo": "no_show", "monto": monto }
+    )
+
 
 async def renovar_membresias_recurrentes():
   """Desactivada: las renovaciones ahora las cobra Stripe (suscripciones)."""
