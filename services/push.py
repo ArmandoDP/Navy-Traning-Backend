@@ -175,7 +175,7 @@ async def check_no_shows():
 
   for clase in (clases_res.data or []):
     try:
-      reservas_res = supabase.table("reservas")        .select("id, cliente_id, estatus, origen, membresia_id, clientes(paquete_id, paquetes(penalizacion_noshow, monto_penalizacion))")        .eq("clase_id", clase["id"])        .in_("estatus", ["Confirmada", "No Show"])        .execute()
+      reservas_res = supabase.table("reservas")        .select("id, cliente_id, estatus, origen, membresia_id, clientes(email, paquete_id, paquetes(penalizacion_noshow, monto_penalizacion))")        .eq("clase_id", clase["id"])        .in_("estatus", ["Confirmada", "No Show"])        .execute()
     except Exception as e:
       print(f"no-show: no se pudo leer la clase {clase['id']}:", e)
       continue
@@ -190,9 +190,45 @@ async def check_no_shows():
     supabase.table("clases").update({ "estado_actual": "Finalizada" })      .eq("id", clase["id"]).neq("estado_actual", "Finalizada").execute()
 
 
+# origen -> (tabla de check-ins, columna con la hora del check-in, validación extra)
+CHECKINS_PLATAFORMA = {
+  "wellhub":   ("wellhub_checkins",   "created_at", None),
+  "totalpass": ("totalpass_checkins", "started_at", "Validado"),
+}
+
+
+def _no_show_plataforma(clase: dict, reserva: dict):
+  """Wellhub / TotalPass: reserva 'Confirmada' de una clase que ya terminó, sin asistencia en Navy y sin check-in
+  de la plataforma cerca de la hora de la clase → No Show. Sin cobro (la plataforma no tiene tarjeta con Navy).
+  Se espera 7 h después de la clase porque el check-in puede llegar con retraso."""
+  origen = (reserva.get("origen") or "").strip().lower()
+  if origen not in CHECKINS_PLATAFORMA or reserva.get("estatus") != "Confirmada":
+    return
+  tabla, col_hora, estatus_ok = CHECKINS_PLATAFORMA[origen]
+  horario = datetime.fromisoformat(clase["horario"].replace("Z", "+00:00"))
+  if datetime.now(timezone.utc) - horario < timedelta(hours=7):
+    return
+  cliente_id = reserva["cliente_id"]
+  if (supabase.table("asistencias").select("id").eq("cliente_id", cliente_id)
+        .eq("clase_id", clase["id"]).limit(1).execute().data):
+    return
+  desde = (horario - timedelta(hours=4)).isoformat()
+  hasta = (horario + timedelta(hours=6)).isoformat()
+  def base():
+    q = supabase.table(tabla).select("id").gte(col_hora, desde).lte(col_hora, hasta).limit(1)
+    return q.eq("estatus", estatus_ok) if estatus_ok else q
+  if base().eq("cliente_id", cliente_id).execute().data:
+    return
+  email = ((reserva.get("clientes") or {}).get("email") or "").strip()
+  if email and base().ilike("email", email.replace("_", r"\_")).execute().data:
+    return
+  supabase.table("reservas").update({"estatus": "No Show"}).eq("id", reserva["id"]).eq("estatus", "Confirmada").execute()
+
+
 async def _procesar_no_show(clase: dict, reserva: dict, origenes_sin_cobro: set):
   cliente_id = reserva["cliente_id"]
   if (reserva.get("origen") or "").strip().lower() in origenes_sin_cobro:
+    _no_show_plataforma(clase, reserva)   # sin cobro: solo se refleja el No Show
     return
 
   # El paquete que vale es el de la reserva; si no lo tiene, el actual del cliente
