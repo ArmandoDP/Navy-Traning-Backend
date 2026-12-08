@@ -1,5 +1,6 @@
 # routers/promociones.py  →  prefijo /promociones
 # Dirección crea y maneja promociones; la app y el CRM consultan precios con promoción.
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from fastapi import APIRouter, HTTPException, Request
 from services.supabase import supabase
@@ -8,6 +9,21 @@ from services import promociones as P
 from services.stripe_service import precio_paquete
 
 router = APIRouter()
+
+# Las rutas que solo consultan Supabase van como "def" (no "async def"): FastAPI las corre aparte y
+# el servidor no se traba esperando a la base. Las consultas de cada ruta salen al mismo tiempo.
+_pool = ThreadPoolExecutor(max_workers=8)
+
+
+def _todo(consulta, tam: int = 1000) -> list:
+  """Todas las filas (Supabase regresa máximo 1,000 por consulta)."""
+  filas, i = [], 0
+  while True:
+    lote = consulta().range(i, i + tam - 1).execute().data or []
+    filas += lote
+    if len(lote) < tam:
+      return filas
+    i += tam
 CAMPOS = ("nombre", "mensaje", "tipo", "valor", "duracion", "meses", "audiencia", "sucursales", "inicia", "termina", "usos_maximos", "activa")
 
 
@@ -33,18 +49,30 @@ def _guardar_items(pid: str, items: list[dict]):
 
 # ── Dirección ─────────────────────────────────────────────────────────────────
 @router.get("")
-async def lista(request: Request):
+def lista(request: Request):
   staff_de_sesion(request, roles=["direccion"])
-  promos = supabase.table("promociones").select("*").order("created_at", desc=True).execute().data or []
-  items = supabase.table("promocion_items").select("promocion_id, item_tipo, item_id").execute().data or []
-  usos = supabase.table("promocion_usos").select("promocion_id, precio_original, precio_final").eq("estatus", "aplicado").execute().data or []
+  f_promos = _pool.submit(lambda: supabase.table("promociones").select("*").order("created_at", desc=True).execute().data or [])
+  f_items = _pool.submit(_todo, lambda: supabase.table("promocion_items").select("promocion_id, item_tipo, item_id"))
+  f_usos = _pool.submit(_todo, lambda: supabase.table("promocion_usos").select("promocion_id, precio_original, precio_final").eq("estatus", "aplicado"))
+  promos, items, usos = f_promos.result(), f_items.result(), f_usos.result()
+
+  por_promo: dict[str, list] = {}
+  for i in items:
+    por_promo.setdefault(i["promocion_id"], []).append({"tipo": i["item_tipo"], "id": i["item_id"]})
+  suma: dict[str, list] = {}                       # promoción → [usos, original, final]
+  for u in usos:
+    t = suma.setdefault(u["promocion_id"], [0, 0.0, 0.0])
+    t[0] += 1
+    t[1] += float(u["precio_original"] or 0)
+    t[2] += float(u["precio_final"] or 0)
+
   ahora = datetime.now(timezone.utc).isoformat()
   for p in promos:
-    p["items"] = [{"tipo": i["item_tipo"], "id": i["item_id"]} for i in items if i["promocion_id"] == p["id"]]
-    mios = [u for u in usos if u["promocion_id"] == p["id"]]
-    p["usos"] = len(mios)
-    p["descontado"] = round(sum(float(u["precio_original"] or 0) - float(u["precio_final"] or 0) for u in mios), 2)
-    p["vendido"] = round(sum(float(u["precio_final"] or 0) for u in mios), 2)
+    n, original, final = suma.get(p["id"], [0, 0.0, 0.0])
+    p["items"] = por_promo.get(p["id"], [])
+    p["usos"] = n
+    p["descontado"] = round(original - final, 2)
+    p["vendido"] = round(final, 2)
     p["estado"] = ("Apagada" if not p["activa"] else "Programada" if p.get("inicia") and p["inicia"] > ahora
                    else "Terminada" if p.get("termina") and p["termina"] < ahora
                    else "Agotada" if p.get("usos_maximos") and p["usos"] >= p["usos_maximos"] else "Activa")
@@ -52,18 +80,28 @@ async def lista(request: Request):
 
 
 @router.get("/catalogo")
-async def catalogo(request: Request):
+def catalogo(request: Request):
   """Todo lo que se puede poner en promoción: paquetes (con su precio por sucursal) y productos de The Galley."""
   staff_de_sesion(request, roles=["direccion"])
-  paquetes = supabase.table("paquetes").select("id, nombre, precio, es_recurrente, vigencia_dias, clases_incluidas, estatus").execute().data or []
-  precios = supabase.table("paquete_precios").select("paquete_id, sucursal_id, precio_app").execute().data or []
+
+  def _productos():
+    try:
+      return _todo(lambda: supabase.table("productos").select("*"))
+    except Exception:
+      return []
+
+  f_paq = _pool.submit(_todo, lambda: supabase.table("paquetes").select("id, nombre, precio, es_recurrente, vigencia_dias, clases_incluidas, estatus"))
+  f_pre = _pool.submit(_todo, lambda: supabase.table("paquete_precios").select("paquete_id, sucursal_id, precio_app"))
+  f_prod = _pool.submit(_productos)
+  f_suc = _pool.submit(lambda: supabase.table("sucursales").select("id, nombre").order("nombre").execute().data or [])
+  paquetes, precios, productos, sucursales = f_paq.result(), f_pre.result(), f_prod.result(), f_suc.result()
+
+  por_paquete: dict[str, dict] = {}
+  for x in precios:
+    if x.get("precio_app"):
+      por_paquete.setdefault(x["paquete_id"], {})[x["sucursal_id"]] = x["precio_app"]
   for p in paquetes:
-    p["precios"] = {x["sucursal_id"]: x["precio_app"] for x in precios if x["paquete_id"] == p["id"] and x.get("precio_app")}
-  try:
-    productos = supabase.table("productos").select("*").execute().data or []
-  except Exception:
-    productos = []
-  sucursales = supabase.table("sucursales").select("id, nombre").order("nombre").execute().data or []
+    p["precios"] = por_paquete.get(p["id"], {})
   return {"paquetes": [p for p in paquetes if (p.get("estatus") or "Activo") == "Activo" and "retirado" not in (p["nombre"] or "").lower()],
           "productos": [{"id": x["id"], "nombre": x.get("nombre"), "precio": x.get("precio") or x.get("precio_venta"),
                          "categoria": x.get("categoria"), "sucursal_id": x.get("sucursal_id")}
@@ -138,13 +176,17 @@ async def precios(request: Request):
   b = await request.json()
   suc, cid = b.get("sucursal_id"), b.get("cliente_id")
   cache, out = {}, {}
-  for it in b.get("items") or []:
+  lista_items = b.get("items") or []
+  # Todos los paquetes en UNA consulta (antes era una por paquete)
+  ids_paq = list({it.get("id") for it in lista_items if it.get("tipo") == "paquete" and it.get("id")})
+  paquetes = {x["id"]: x for x in (supabase.table("paquetes").select("id, precio, es_recurrente").in_("id", ids_paq).execute().data or [])} if ids_paq else {}
+  for it in lista_items:
     tipo, iid = it.get("tipo"), it.get("id")
     if tipo == "paquete":
-      paq = supabase.table("paquetes").select("id, precio, es_recurrente").eq("id", iid).limit(1).execute().data
+      paq = paquetes.get(iid)
       if not paq: continue
-      base = float(it.get("precio") or precio_paquete(paq[0], suc) or 0)
-      promo = P.mejor_promocion(cid, "paquete", iid, suc, base, recurrente=bool(paq[0].get("es_recurrente")), _cache=cache)
+      base = float(it.get("precio") or precio_paquete(paq, suc) or 0)
+      promo = P.mejor_promocion(cid, "paquete", iid, suc, base, recurrente=bool(paq.get("es_recurrente")), _cache=cache)
     else:
       base = float(it.get("precio") or 0)
       promo = P.mejor_promocion(cid, "producto", iid, suc, base, _cache=cache)
