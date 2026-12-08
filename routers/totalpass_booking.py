@@ -69,7 +69,7 @@ async def confirmar_slot(slot_id: str, token: str, state: str, reason: str = "re
 VENTANA_CANCELACION_MIN = int(os.getenv("CANCELACION_MIN", "720"))   # 12 h: cancelar después = cancelación tardía (alerta)
 
 
-async def _cancelar_booking_totalpass(slot_id: str, body: dict):
+async def _cancelar_booking_totalpass(slot_id: str, body: dict, por_usuario: bool = False):
   """El usuario canceló en TotalPass: liberar su lugar en Navy."""
   bk = supabase.table("totalpass_bookings")\
     .select("id, clase_id, cliente_id, reserva_id, estatus, email, occurrence_uuid, principal")\
@@ -97,8 +97,18 @@ async def _cancelar_booking_totalpass(slot_id: str, body: dict):
     supabase.table("totalpass_bookings").update({"estatus": "Cancelado"})\
       .eq("occurrence_uuid", b["occurrence_uuid"]).ilike("email", b["email"]).eq("principal", False).execute()
 
+  # Cancelación tardía (menos de 12 h): el lugar se libera igual y la lista de espera corre igual, pero la reserva
+  # queda marcada como consumida y el CRM la muestra como No Show. Solo si canceló el usuario y la clase sigue activa.
+  cambios = {"estatus": "Cancelada"}
+  if por_usuario and b.get("clase_id"):
+    cl = supabase.table("clases").select("horario, estado").eq("id", b["clase_id"]).limit(1).execute().data or []
+    if cl and (cl[0].get("estado") or "Activa") == "Activa" and cl[0].get("horario"):
+      faltan = datetime.fromisoformat(cl[0]["horario"].replace("Z", "+00:00")) - datetime.now(timezone.utc)
+      if timedelta(0) < faltan < timedelta(minutes=VENTANA_CANCELACION_MIN):
+        cambios["clase_consumida"] = True
+
   if b.get("reserva_id"):
-    supabase.table("reservas").update({"estatus": "Cancelada"}).eq("id", b["reserva_id"]).execute()
+    supabase.table("reservas").update(cambios).eq("id", b["reserva_id"]).execute()
   else:
     # Bookings viejos sin reserva_id: la reserva TotalPass activa de ese cliente en esa clase
     q = supabase.table("reservas").select("id").eq("clase_id", b["clase_id"])\
@@ -106,7 +116,7 @@ async def _cancelar_booking_totalpass(slot_id: str, body: dict):
     q = q.eq("cliente_id", b["cliente_id"]) if b.get("cliente_id") else q.is_("cliente_id", "null")
     r = q.limit(1).execute()
     if r.data:
-      supabase.table("reservas").update({"estatus": "Cancelada"}).eq("id", r.data[0]["id"]).execute()
+      supabase.table("reservas").update(cambios).eq("id", r.data[0]["id"]).execute()
 
   await sincronizar_cupos(b["clase_id"])
 
@@ -138,7 +148,7 @@ async def totalpass_booking_webhook(request: Request):
     # ── Cancelación, expiración o rechazo: el lugar se libera ──
     # (antes solo se reconocía "cancel"; las "expired"/"rejected" se quedaban ocupando lugar)
     if any(x in estado for x in ("cancel", "expired", "reject", "denied", "refused")):
-      return await _cancelar_booking_totalpass(slot_id, body)
+      return await _cancelar_booking_totalpass(slot_id, body, por_usuario=("cancel" in estado))
 
     clase_res = supabase.table("clases").select("id, capacidad_max, sucursal_id")\
       .eq("totalpass_occurrence_uuid", str(occurrence_uuid)).limit(1).execute()
