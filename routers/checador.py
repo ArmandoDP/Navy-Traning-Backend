@@ -1,18 +1,18 @@
 # routers/checador.py  →  prefijo /checador
-# Checador de staff: QR de un solo uso en la pantalla de la sucursal, escaneo desde el celular
-# (app o cámara → web), clases del día y generación de clases impartidas.
+# Checador de staff: QR de un solo uso en Front Desk, escaneo desde el celular,
+# confirmación de Front Desk, clases del día y generación de clases impartidas.
 #
 # Reglas:
-#   - La pantalla del QR la abre una cuenta de Front / Manager / Submanager / admin, solo de sus sucursales.
+#   - Solo Front / Manager / Submanager / admin generan QRs y confirman, y solo de sus sucursales.
 #   - El QR se quema al escanearse y vence a los pocos segundos.
 #   - El celular tiene que estar a menos de RADIO_M metros de la sucursal.
 #   - Coach (tipo_pago "Por clase"): solo puede checar entrada si tiene clases hoy en esa sucursal,
 #     desde VENTANA_ANTES_MIN minutos antes de su primera clase hasta que termina la última.
 #   - Staff de "Por hora" y "Fijo + clases" (incluye The Galley): siempre puede checar; se marca si no era
 #     su día según su horario semanal, y su salida se cierra sola 10 min después de su hora de salida.
-#   - Escanear = registrado. Ya NO hay confirmación de Front Desk (dic 2026: se quitó para hacerlo sencillo).
-#     La seguridad queda en: QR que cambia en la pantalla de la sucursal + "¿te toca hoy?" + todo registrado.
-#   - Volver a escanear = salida (si ya pasaron SALIDA_MIN_MIN desde su entrada). Si se olvida, se cierra sola.
+#   - Toda entrada queda "pendiente" hasta que Front Desk la confirme. Nadie confirma la suya,
+#     salvo el primero de Front Desk / gerencia que llega cuando no hay nadie más para confirmarlo.
+#   - La salida no necesita confirmación.
 import hashlib, math, os, secrets, time
 import httpx
 from datetime import date, datetime, timedelta, timezone
@@ -33,7 +33,6 @@ VENTANA_ANTES_MIN  = 120     # coach: puede checar desde 2 h antes de su primera
 VENTANA_TURNO_MIN  = 60      # staff, managers y dirección: desde 1 h antes de su turno
 TOLERANCIA_MIN     = 15      # una clase cuenta si checó antes de inicio + 15 min
 GRACIA_SALIDA_MIN  = 10      # el staff que olvida su salida se cierra 10 min después de su hora
-SALIDA_MIN_MIN     = 10      # volver a escanear antes de 10 min de su entrada no cuenta como salida (doble escaneo)
 TIPOS_OPERADOR     = {"front", "manager", "submanager", "admin"}
 ROLES_ADMIN        = {"admin", "super_admin", "direccion", "dirección", "director"}   # rol "gerente" también opera el checador
 
@@ -212,16 +211,6 @@ def _adentro_hoy(sucursal_id: str) -> dict[str, dict]:
   return adentro
 
 
-def _reservas_por_clase(ids: list[str]) -> dict[str, int]:
-  """Reservas activas (sin lista de espera) de varias clases en UNA consulta, en vez de una por clase."""
-  cuenta: dict[str, int] = {}
-  for i in range(0, len(ids), 150):
-    for r in supabase.table("reservas").select("clase_id").in_("clase_id", ids[i:i + 150])\
-        .neq("estatus", "Cancelada").eq("lista_espera", False).execute().data or []:
-      cuenta[r["clase_id"]] = cuenta.get(r["clase_id"], 0) + 1
-  return cuenta
-
-
 def _sucursal_hoy(sucursal_id: str) -> list[dict]:
   """Para la pantalla del staff: las clases de hoy, su coach y si ya llegó."""
   ini, fin = _dia_cdmx()
@@ -230,12 +219,12 @@ def _sucursal_hoy(sucursal_id: str) -> list[dict]:
     .eq("sucursal_id", sucursal_id).gte("horario", ini.isoformat()).lt("horario", fin.isoformat())\
     .neq("estado", "Cancelada").order("horario").execute().data or []
   adentro = _adentro_hoy(sucursal_id)
-  cuenta = _reservas_por_clase([c["id"] for c in clases])
   out = []
   for c in clases:
     if "open gym" in (c.get("nombre_clase") or "").lower():
       continue
-    n = cuenta.get(c["id"], 0)
+    n = supabase.table("reservas").select("id", count="exact", head=True)\
+      .eq("clase_id", c["id"]).neq("estatus", "Cancelada").eq("lista_espera", False).execute().count or 0
     out.append({
       "id": c["id"], "nombre": (c.get("nombre_clase") or "").strip(), "horario": c["horario"],
       "duracion": c.get("duracion_minutos") or 60, "cupo": c.get("capacidad_max") or 0, "reservas": n,
@@ -413,8 +402,15 @@ def _ficha(f: dict, sucursal_id: str) -> dict:
 # Front Desk: sucursales, QR, pendientes y confirmación
 # ══════════════════════════════════════════════════════════════════════════════
 
+# Rutas que solo consultan la base: "def" (no "async def"). FastAPI las corre aparte y el servidor
+# no se traba esperando a Supabase (antes, mientras se armaba el tablero, hasta el QR esperaba).
+# Las consultas de cada ruta salen al mismo tiempo.
+from concurrent.futures import ThreadPoolExecutor as _Pool
+_pool = _Pool(max_workers=8)
+
+
 @router.get("/sucursales")
-async def sucursales(request: Request):
+def sucursales(request: Request):
   s = _operador(request)
   ids = list(_sucursales_de(s))
   if not ids:
@@ -428,7 +424,7 @@ class PedirQR(BaseModel):
 
 
 @router.post("/qr")
-async def qr(body: PedirQR, request: Request):
+def qr(body: PedirQR, request: Request):
   s = _operador(request, body.sucursal_id)
   codigo = secrets.token_urlsafe(18)
   expira = _ahora() + timedelta(seconds=QR_VIDA_SEG)
@@ -441,37 +437,58 @@ async def qr(body: PedirQR, request: Request):
 
 
 @router.get("/pendientes")
-async def pendientes(sucursal_id: str, request: Request):
-  """Se consulta cada 2 s: una marca del último movimiento, para que la pantalla sepa cuándo renovar el QR
-  y el tablero. (Ya no hay entradas por confirmar: "por_confirmar" siempre va vacío, por compatibilidad.)"""
+def pendientes(sucursal_id: str, request: Request, ligero: bool = False):
+  """Se consulta cada pocos segundos: una marca del último movimiento, para que la pantalla sepa cuándo
+  renovar el QR y el tablero. ligero=true (lo que usa la pantalla del checador): solo la marca, sin fichas."""
   _operador(request, sucursal_id)
   ini, _ = _dia_cdmx()
 
-  ult_ch = supabase.table("checadas").select("created_at").eq("sucursal_id", sucursal_id)\
-    .gte("created_at", ini.isoformat()).order("created_at", desc=True).limit(1).execute().data
-  ult_in = supabase.table("checadas_intentos").select("created_at").eq("sucursal_id", sucursal_id)\
-    .gte("created_at", ini.isoformat()).order("created_at", desc=True).limit(1).execute().data
+  f_ch = _pool.submit(lambda: supabase.table("checadas").select("created_at").eq("sucursal_id", sucursal_id)
+    .gte("created_at", ini.isoformat()).order("created_at", desc=True).limit(1).execute().data)
+  f_in = _pool.submit(lambda: supabase.table("checadas_intentos").select("created_at").eq("sucursal_id", sucursal_id)
+    .gte("created_at", ini.isoformat()).order("created_at", desc=True).limit(1).execute().data)
+  pend = [] if ligero else supabase.table("checadas")\
+    .select("id, staff_id, tipo, estado, registrado_at, distancia_m, dia_asignado, staff:staff_id(nombre, primer_apellido, nivel, tipo, tipo_pago)")\
+    .eq("sucursal_id", sucursal_id).eq("estado", "pendiente").gte("registrado_at", ini.isoformat())\
+    .order("registrado_at").limit(10).execute().data or []
+  ult_ch, ult_in = f_ch.result(), f_in.result()
   marca = max([x[0]["created_at"] for x in (ult_ch, ult_in) if x] or [""])
 
-  return {"por_confirmar": [], "ultimo_movimiento": marca}
+  return {"por_confirmar": [_ficha(f, sucursal_id) for f in pend], "ultimo_movimiento": marca}
 
 
 @router.get("/tablero")
-async def tablero(sucursal_id: str, request: Request):
+def tablero(sucursal_id: str, request: Request):
   """El tablero de la sucursal para Front Desk: quién está adentro, clases del día con su coach,
   alertas, números del día y movimientos."""
   _operador(request, sucursal_id)
   ini, fin = _dia_cdmx()
   ahora = _ahora()
 
-  checadas = supabase.table("checadas")\
-    .select("id, staff_id, tipo, estado, registrado_at, motivo, staff:staff_id(nombre, primer_apellido, nivel, tipo, tipo_pago)")\
-    .eq("sucursal_id", sucursal_id).gte("registrado_at", ini.isoformat())\
-    .order("registrado_at").execute().data or []
-  intentos = supabase.table("checadas_intentos")\
-    .select("id, motivo, detalle, created_at, staff:staff_id(nombre, primer_apellido)")\
-    .eq("sucursal_id", sucursal_id).gte("created_at", ini.isoformat())\
-    .order("created_at", desc=True).limit(30).execute().data or []
+  # Las 3 consultas al mismo tiempo (antes una tras otra)
+  f_checadas = _pool.submit(lambda: supabase.table("checadas")
+    .select("id, staff_id, tipo, estado, registrado_at, motivo, staff:staff_id(nombre, primer_apellido, nivel, tipo, tipo_pago)")
+    .eq("sucursal_id", sucursal_id).gte("registrado_at", ini.isoformat())
+    .order("registrado_at").execute().data or [])
+  f_intentos = _pool.submit(lambda: supabase.table("checadas_intentos")
+    .select("id, motivo, detalle, created_at, staff:staff_id(nombre, primer_apellido)")
+    .eq("sucursal_id", sucursal_id).gte("created_at", ini.isoformat())
+    .order("created_at", desc=True).limit(30).execute().data or [])
+  f_clases = _pool.submit(lambda: supabase.table("clases")
+    .select("id, nombre_clase, horario, duracion_minutos, capacidad_max, coach_id, staff:coach_id(nombre, primer_apellido)")
+    .eq("sucursal_id", sucursal_id).gte("horario", ini.isoformat()).lt("horario", fin.isoformat())
+    .neq("estado", "Cancelada").order("horario").execute().data or [])
+  checadas, intentos, clases = f_checadas.result(), f_intentos.result(), f_clases.result()
+
+  # Reservas de TODAS las clases del día en una sola consulta (antes era una consulta por clase)
+  ids_clases = [c["id"] for c in clases]
+  reservas_por_clase: dict[str, int] = {}
+  # (en grupos de 15 clases, todos al mismo tiempo: Supabase corta cada respuesta en 1,000 filas)
+  grupos = [ids_clases[i:i + 15] for i in range(0, len(ids_clases), 15)]
+  for filas_r in _pool.map(lambda ids: supabase.table("reservas").select("clase_id").in_("clase_id", ids)
+                           .neq("estatus", "Cancelada").eq("lista_espera", False).limit(1000).execute().data or [], grupos):
+    for r_ in filas_r:
+      reservas_por_clase[r_["clase_id"]] = reservas_por_clase.get(r_["clase_id"], 0) + 1
 
   adentro: dict[str, dict] = {}
   llegaron: set[str] = set()
@@ -490,12 +507,7 @@ async def tablero(sucursal_id: str, request: Request):
       adentro.pop(c["staff_id"], None)
 
   # Clases de hoy con su coach y en qué va cada una
-  clases = supabase.table("clases")\
-    .select("id, nombre_clase, horario, duracion_minutos, capacidad_max, coach_id, staff:coach_id(nombre, primer_apellido)")\
-    .eq("sucursal_id", sucursal_id).gte("horario", ini.isoformat()).lt("horario", fin.isoformat())\
-    .neq("estado", "Cancelada").order("horario").execute().data or []
   lista, alertas, terminadas = [], [], 0
-  cuenta = _reservas_por_clase([c["id"] for c in clases])
   for c in clases:
     if "open gym" in (c.get("nombre_clase") or "").lower():
       continue
@@ -515,7 +527,7 @@ async def tablero(sucursal_id: str, request: Request):
       estado_c = "no_ha_llegado"
     else:
       estado_c = "mas_tarde"
-    reservas = cuenta.get(c["id"], 0)
+    reservas = reservas_por_clase.get(c["id"], 0)
     item = {"id": c["id"], "nombre": (c.get("nombre_clase") or "").strip(), "horario": c["horario"],
             "duracion": c.get("duracion_minutos") or 60, "cupo": c.get("capacidad_max") or 0,
             "reservas": reservas, "coach": coach, "estado": estado_c}
@@ -700,12 +712,11 @@ async def escanear(body: Escaneo, request: Request):
     .eq("staff_id", s["id"]).eq("sucursal_id", suc_id).gte("registrado_at", ini.isoformat())\
     .neq("estado", "rechazada").order("registrado_at", desc=True).limit(1).execute().data
   if ultima and ultima[0]["tipo"] == "entrada":
-    entrada = _dt(ultima[0]["registrado_at"])
-    if _ahora() - entrada < timedelta(minutes=SALIDA_MIN_MIN):
-      # Escaneó dos veces seguidas: no es su salida, ya estaba registrada su entrada
-      return {"ok": True, "tipo": "entrada", "estado": "confirmada", "ya_estaba": True, "checada_id": ultima[0]["id"],
-              "nombre": s.get("nombre"), "sucursal": suc["nombre"], "hora": ultima[0]["registrado_at"]}
+    if ultima[0]["estado"] == "pendiente":
+      return {"ok": True, "tipo": "entrada", "estado": "pendiente", "checada_id": ultima[0]["id"],
+              "nombre": s.get("nombre"), "sucursal": suc["nombre"]}
     sal = supabase.table("checadas").insert({**base, "tipo": "salida", "estado": "confirmada"}).execute().data[0]
+    entrada = _dt(ultima[0]["registrado_at"])
     minutos = int((_dt(sal["registrado_at"]) - entrada).total_seconds() // 60)
     return {"ok": True, "tipo": "salida", "estado": "confirmada", "checada_id": sal["id"],
             "nombre": s.get("nombre"), "sucursal": suc["nombre"],
@@ -754,13 +765,21 @@ async def escanear(body: Escaneo, request: Request):
                       f"Tu turno era hasta las {bloques[-1][1]}. No se registró tu entrada.", sucursal=suc["nombre"])
     dia_asignado, salida_prog = _turno_de_hoy(s["id"], suc_id)
 
-  # Entrada registrada al instante (sin confirmación de Front Desk)
+  # El primero de Front Desk / gerencia que llega no tiene quién lo confirme: se confirma solo
+  estado_ini, motivo_ini = "pendiente", None
+  if _puede_operar(s) and not [x for x in _adentro_hoy(suc_id) if x != s["id"]]:
+    otros_operadores = supabase.table("checadas").select("staff_id, staff:staff_id(tipo, rol)")\
+      .eq("sucursal_id", suc_id).gte("registrado_at", ini.isoformat()).eq("tipo", "entrada")\
+      .eq("estado", "pendiente").neq("staff_id", s["id"]).execute().data or []
+    if not otros_operadores:
+      estado_ini, motivo_ini = "automatica", "Primera entrada de Front Desk / gerencia: nadie más para confirmar"
+
   ent = supabase.table("checadas").insert({
-    **base, "tipo": "entrada", "estado": "confirmada", "dia_asignado": dia_asignado,
+    **base, "tipo": "entrada", "estado": estado_ini, "motivo": motivo_ini, "dia_asignado": dia_asignado,
     "salida_programada": salida_prog.isoformat() if salida_prog else None,
   }).execute().data[0]
-  return {"ok": True, "tipo": "entrada", "estado": "confirmada", "checada_id": ent["id"],
-          "nombre": s.get("nombre"), "sucursal": suc["nombre"], "hora": ent["registrado_at"]}
+  return {"ok": True, "tipo": "entrada", "estado": "confirmada" if estado_ini == "automatica" else "pendiente",
+          "checada_id": ent["id"], "nombre": s.get("nombre"), "sucursal": suc["nombre"]}
 
 
 PUESTOS = {"coach": "Coach", "front": "Front Desk", "galley": "The Galley", "limpieza": "Limpieza",
@@ -784,7 +803,7 @@ async def mi_dia(request: Request):
   u = ult[0] if ult else None
   estado = None
   if u and u["tipo"] == "entrada":
-    estado = "adentro"
+    estado = "pendiente" if u["estado"] == "pendiente" else "adentro"
   elif u and u["tipo"] == "salida":
     estado = "salio"
 
@@ -824,22 +843,10 @@ async def mi_dia(request: Request):
   elif coach:
     out["proxima_clase"] = _proxima_clase(s["id"])
 
-  # Sus números de la quincena (para las pastillitas de la tarjeta del Home)
-  try:
-    if coach:
-      ini_q, fin_q = _quincena()
-      dadas = supabase.table("clases_impartidas").select("id", count="exact", head=True)\
-        .eq("coach_id", s["id"]).eq("estado", "impartida")\
-        .gte("horario", ini_q.isoformat()).lt("horario", fin_q.isoformat()).execute().count or 0
-      out["quincena"] = {"clases": dadas}
-    else:
-      out["quincena"] = _quincena_staff(s["id"])
-  except Exception as e:
-    print("mi-dia: no se pudo calcular la quincena:", e)
-
   # Gerencia: cómo va su sucursal hoy
   if gerencia and suc_id:
-    por_confirmar = 0                      # ya no hay entradas por confirmar
+    por_confirmar = supabase.table("checadas").select("id", count="exact", head=True)\
+      .eq("sucursal_id", suc_id).eq("estado", "pendiente").gte("registrado_at", ini.isoformat()).execute().count or 0
     n_clases = supabase.table("clases").select("id", count="exact", head=True).eq("sucursal_id", suc_id)\
       .gte("horario", ini.isoformat()).lt("horario", fin.isoformat()).neq("estado", "Cancelada").execute().count or 0
     out["sucursal_hoy"] = {"adentro": len(_adentro_hoy(suc_id)), "por_confirmar": por_confirmar, "clases": n_clases}
@@ -1137,7 +1144,7 @@ async def generar_clases_impartidas():
   existentes = {}
   ids = [c["id"] for c in listas]
   for i in range(0, len(ids), 200):
-    for f in supabase.table("clases_impartidas").select("clase_id, estado, motivo_estado, resuelto_por")\
+    for f in supabase.table("clases_impartidas").select("clase_id, estado, resuelto_por")\
         .in_("clase_id", ids[i:i + 200]).execute().data or []:
       existentes[f["clase_id"]] = f
 
@@ -1148,8 +1155,7 @@ async def generar_clases_impartidas():
       continue                                               # congelada
     try:
       fila = _evaluar_clase(c)
-      # Sin cambios: no se vuelve a escribir (antes se reescribían cada 10 min → miles de updates al día)
-      if prev and prev["estado"] == fila.get("estado") and (prev.get("motivo_estado") or None) == (fila.get("motivo_estado") or None):
+      if prev and prev["estado"] == fila["estado"] == "no_aplica":
         continue
       supabase.table("clases_impartidas").upsert(fila, on_conflict="clase_id").execute()
       n += 1
