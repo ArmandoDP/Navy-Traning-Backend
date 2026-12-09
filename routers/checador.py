@@ -31,6 +31,7 @@ RADIO_M            = 300     # distancia máxima a la sucursal
 VALIDAR_UBICACION  = os.getenv("CHECADOR_UBICACION", "off").lower() == "on"
 VENTANA_ANTES_MIN  = 120     # coach: puede checar desde 2 h antes de su primera clase
 VENTANA_TURNO_MIN  = 60      # staff, managers y dirección: desde 1 h antes de su turno
+SALIDA_MIN_MIN     = 10      # volver a escanear antes de 10 min de su entrada no cuenta como salida (doble escaneo)
 TOLERANCIA_MIN     = 15      # una clase cuenta si checó antes de inicio + 15 min
 GRACIA_SALIDA_MIN  = 10      # el staff que olvida su salida se cierra 10 min después de su hora
 TIPOS_OPERADOR     = {"front", "manager", "submanager", "admin"}
@@ -712,11 +713,12 @@ async def escanear(body: Escaneo, request: Request):
     .eq("staff_id", s["id"]).eq("sucursal_id", suc_id).gte("registrado_at", ini.isoformat())\
     .neq("estado", "rechazada").order("registrado_at", desc=True).limit(1).execute().data
   if ultima and ultima[0]["tipo"] == "entrada":
-    if ultima[0]["estado"] == "pendiente":
-      return {"ok": True, "tipo": "entrada", "estado": "pendiente", "checada_id": ultima[0]["id"],
-              "nombre": s.get("nombre"), "sucursal": suc["nombre"]}
-    sal = supabase.table("checadas").insert({**base, "tipo": "salida", "estado": "confirmada"}).execute().data[0]
     entrada = _dt(ultima[0]["registrado_at"])
+    if _ahora() - entrada < timedelta(minutes=SALIDA_MIN_MIN):
+      # Escaneó dos veces seguidas: no es su salida, ya estaba registrada su entrada
+      return {"ok": True, "tipo": "entrada", "estado": "confirmada", "ya_estaba": True, "checada_id": ultima[0]["id"],
+              "nombre": s.get("nombre"), "sucursal": suc["nombre"], "hora": ultima[0]["registrado_at"]}
+    sal = supabase.table("checadas").insert({**base, "tipo": "salida", "estado": "confirmada"}).execute().data[0]
     minutos = int((_dt(sal["registrado_at"]) - entrada).total_seconds() // 60)
     return {"ok": True, "tipo": "salida", "estado": "confirmada", "checada_id": sal["id"],
             "nombre": s.get("nombre"), "sucursal": suc["nombre"],
@@ -765,21 +767,13 @@ async def escanear(body: Escaneo, request: Request):
                       f"Tu turno era hasta las {bloques[-1][1]}. No se registró tu entrada.", sucursal=suc["nombre"])
     dia_asignado, salida_prog = _turno_de_hoy(s["id"], suc_id)
 
-  # El primero de Front Desk / gerencia que llega no tiene quién lo confirme: se confirma solo
-  estado_ini, motivo_ini = "pendiente", None
-  if _puede_operar(s) and not [x for x in _adentro_hoy(suc_id) if x != s["id"]]:
-    otros_operadores = supabase.table("checadas").select("staff_id, staff:staff_id(tipo, rol)")\
-      .eq("sucursal_id", suc_id).gte("registrado_at", ini.isoformat()).eq("tipo", "entrada")\
-      .eq("estado", "pendiente").neq("staff_id", s["id"]).execute().data or []
-    if not otros_operadores:
-      estado_ini, motivo_ini = "automatica", "Primera entrada de Front Desk / gerencia: nadie más para confirmar"
-
+  # Entrada registrada al instante: no se espera la confirmación de Front Desk
   ent = supabase.table("checadas").insert({
-    **base, "tipo": "entrada", "estado": estado_ini, "motivo": motivo_ini, "dia_asignado": dia_asignado,
+    **base, "tipo": "entrada", "estado": "confirmada", "dia_asignado": dia_asignado,
     "salida_programada": salida_prog.isoformat() if salida_prog else None,
   }).execute().data[0]
-  return {"ok": True, "tipo": "entrada", "estado": "confirmada" if estado_ini == "automatica" else "pendiente",
-          "checada_id": ent["id"], "nombre": s.get("nombre"), "sucursal": suc["nombre"]}
+  return {"ok": True, "tipo": "entrada", "estado": "confirmada", "checada_id": ent["id"],
+          "nombre": s.get("nombre"), "sucursal": suc["nombre"], "hora": ent["registrado_at"]}
 
 
 PUESTOS = {"coach": "Coach", "front": "Front Desk", "galley": "The Galley", "limpieza": "Limpieza",
