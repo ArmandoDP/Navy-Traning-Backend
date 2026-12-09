@@ -70,8 +70,9 @@ def mejor_promocion(cliente_id: str | None, item_tipo: str, item_id: str, sucurs
     if ids:
       for it in supabase.table("promocion_items").select("*").in_("promocion_id", ids).execute().data or []:
         cache["items"].setdefault((it["item_tipo"], it["item_id"]), []).append(it["promocion_id"])
-    cache["cli"] = supabase.table("clientes").select("id, es_staff, precio_bloqueado").eq("id", cliente_id).limit(1).execute().data[0] \
-      if cliente_id else None
+    # Si el id no existe en clientes (p. ej. staff u otra cuenta), se trata como sin cliente: igual recibe las promos para "todos"
+    filas = supabase.table("clientes").select("id, es_staff, precio_bloqueado").eq("id", cliente_id).limit(1).execute().data if cliente_id else []
+    cache["cli"] = filas[0] if filas else None
   candidatas = [p for p in cache["promos"] if p["id"] in cache["items"].get((item_tipo, item_id), [])
                 and _aplica_a_cliente(p, cache["cli"])]
   if not candidatas:
