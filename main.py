@@ -16,6 +16,7 @@ from routers.metricas import router as metricas_router
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from services.pausas import reanudar_pausas_vencidas
 from services.planes import avanzar_planes
+from routers.reportes import router as reportes_router
 from routers import auth_publico, plataformas
 from services.aviso_migracion import avisar_vencimientos_migracion
 from services.push import (
@@ -71,6 +72,7 @@ app.include_router(totalpass_booking.router, prefix="/totalpass-booking")
 app.include_router(totalpass_checkin.router, prefix="/totalpass-checkin")
 app.include_router(clientes.router,          prefix="/clientes")
 app.include_router(clases.router,            prefix="/clases")
+app.include_router(reportes_router, prefix="/reportes")
 app.include_router(editar_clase.router,      prefix="/clases")             # /clases/actualizar
 app.include_router(wellhub.router,           prefix="/wellhub")
 app.include_router(sincronizacion.router,    prefix="/sync")               # /sync/cupos
