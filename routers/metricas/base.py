@@ -4,7 +4,7 @@ import time
 from datetime import date, datetime, timedelta, timezone
 from fastapi import HTTPException, Request
 from services.supabase import supabase
-from routers.checador import _staff, _es_admin
+from routers.checador import _staff, _es_admin, _sucursales_de
 
 CDMX = timezone(timedelta(hours=-6))
 
@@ -83,10 +83,7 @@ def quien(request: Request, sucursal_id: str | None) -> dict:
     raise HTTPException(status_code=403, detail="Los tableros son solo para Dirección y Gerencia.")
   if not sucursal_id:
     raise HTTPException(status_code=403, detail="Elige una de tus sucursales arriba.")
-  ids = {x["sucursal_id"] for x in supabase.table("staff_sucursales").select("sucursal_id")
-         .eq("staff_id", s["id"]).execute().data or []}
-  if s.get("sucursal_asignada_id"):
-    ids.add(s["sucursal_asignada_id"])
+  ids = _sucursales_de(s)          # guardadas en memoria unos minutos (antes era una consulta en cada petición)
   if sucursal_id not in ids:
     raise HTTPException(status_code=403, detail="No tienes acceso a esa sucursal.")
   return s

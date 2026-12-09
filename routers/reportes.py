@@ -7,6 +7,7 @@
 # Registrar en main.py:
 #   from routers.reportes import router as reportes_router
 #   app.include_router(reportes_router, prefix="/reportes")
+import time
 from fastapi import APIRouter, HTTPException, Request
 from services.supabase import supabase
 from routers.metricas.base import periodo, quien
@@ -16,26 +17,39 @@ router = APIRouter(tags=["Reportes"])
 POR_PAGINA = 50
 MAX_TODO = 50_000          # una descarga no puede pasar de aquí (un año de una red grande cabe de sobra)
 
+# Cada resultado se guarda 2 min: volver a una página, cambiar de filtro y regresar, o que dos personas
+# abran el mismo reporte, ya no le pregunta otra vez a la base. "Actualizar" (fresco=true) lo recalcula.
+CACHE_SEG = 120
+_cache: dict[tuple, tuple[float, dict]] = {}
 
-def _llamar(funcion: str, **params):
+
+def _llamar(funcion: str, fresco: bool = False, **params) -> dict:
+  clave = (funcion, tuple(sorted(params.items())))
+  hit = _cache.get(clave)
+  if hit and not fresco and time.time() - hit[0] < CACHE_SEG:
+    return hit[1]
   try:
-    return supabase.rpc(funcion, params).execute().data or {}
+    datos = supabase.rpc(funcion, params).execute().data or {}
   except Exception as e:
     print(f"💥 reporte {funcion}: {e}")
     raise HTTPException(status_code=500, detail="No se pudo generar el reporte. Intenta de nuevo.")
+  if len(_cache) > 200:
+    _cache.clear()
+  _cache[clave] = (time.time(), datos)
+  return datos
 
 
 # "def" (no "async def"): FastAPI la corre aparte y el backend no se traba mientras la base calcula
 @router.get("/transacciones")
 def transacciones(request: Request, sucursal_id: str | None = None, desde: str | None = None, hasta: str | None = None,
-                  origen: str = "", metodo: str = "", estatus: str = "", q: str = "", offset: int = 0, todo: bool = False):
+                  origen: str = "", metodo: str = "", estatus: str = "", q: str = "", offset: int = 0, todo: bool = False,
+                  fresco: bool = False):
   """Cada cobro del periodo (membresías, paquetes y The Galley) con método, comisión y neto.
   todo=true → todas las filas, para descargar el Excel/CSV."""
   quien(request, sucursal_id)
   d1, d2, _, _ = periodo(request.query_params.get("periodo") or "mes", desde, hasta)
-  datos = _llamar("reporte_transacciones",
+  datos = _llamar("reporte_transacciones", fresco=fresco,
                   p_desde=d1.isoformat(), p_hasta=d2.isoformat(), p_suc=sucursal_id or None,
                   p_origen=origen, p_metodo=metodo, p_estatus=estatus, p_q=q[:80],
                   p_offset=0 if todo else max(offset, 0), p_limit=MAX_TODO if todo else POR_PAGINA)
-  datos["por_pagina"] = POR_PAGINA
-  return datos
+  return {**datos, "por_pagina": POR_PAGINA}
