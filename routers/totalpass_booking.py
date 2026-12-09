@@ -199,6 +199,15 @@ async def totalpass_booking_webhook(request: Request):
     return { "received": True, "error": str(e) }
 
 
+def _anotar_error(slot_id: str, motivo: str | None):
+  """Guarda en el aviso el último motivo por el que quedó a medias (o lo limpia con None).
+  Nunca rompe el flujo: si la columna `error` aún no existe en la base, solo se ignora."""
+  try:
+    supabase.table("totalpass_bookings").update({"error": motivo[:500] if motivo else None}).eq("slot_id", slot_id).execute()
+  except Exception as e:
+    print(f"No se pudo guardar el motivo del error de {slot_id}: {e}")
+
+
 async def _procesar_reserva(slot_id: str, clase: dict, email: str | None, nombre: str) -> dict:
   """Crea (o reutiliza) la reserva en Navy y confirma el lugar con TotalPass.
   Es segura de repetir: el proceso de reintentos la vuelve a llamar con los avisos que quedaron a medias.
@@ -259,6 +268,7 @@ async def _procesar_reserva(slot_id: str, clase: dict, email: str | None, nombre
       reserva_id = ins.data[0]["id"] if ins.data else None
     except Exception as e:
       print(f"Error insertando reserva TotalPass: {e}")
+      _anotar_error(slot_id, f"No se pudo crear la reserva en el CRM: {e}")
     supabase.table("totalpass_bookings").update({"reserva_id": reserva_id}).eq("slot_id", slot_id).execute()
 
   if hay_cupo:
@@ -274,17 +284,39 @@ async def _procesar_reserva(slot_id: str, clase: dict, email: str | None, nombre
     token = await get_booking_token(place_api_key)
   except Exception as e:
     print(f"⚠️ TotalPass sin token para {slot_id}: {e} — queda Pendiente para reintentar")
+    _anotar_error(slot_id, f"TotalPass no dio token para confirmar: {e or e.__class__.__name__}")
     return {"received": True, "confirmado": hay_cupo, "pendiente_totalpass": True}
 
   if hay_cupo:
     if await confirmar_slot(slot_id, token, "confirmed"):
       supabase.table("totalpass_bookings").update({"estatus": "Confirmado", "reserva_id": reserva_id})\
         .eq("slot_id", slot_id).execute()
+      _anotar_error(slot_id, None)
     else:
       print(f"⚠️ TotalPass no aceptó la confirmación de {slot_id} — queda Pendiente para reintentar")
+      _anotar_error(slot_id, "TotalPass no aceptó la confirmación del lugar")
   else:
     if await confirmar_slot(slot_id, token, "denied", "class_overbooked"):
       supabase.table("totalpass_bookings").update({"estatus": "Rechazado"}).eq("slot_id", slot_id).execute()
+    else:
+      # TotalPass no aceptó el rechazo: la persona ya tiene su lugar en la app de TotalPass y va a llegar.
+      # Se registra igual (sobrecupo) para que recepción la vea en el CRM, en lugar de dejarla sin reserva.
+      try:
+        ins = supabase.table("reservas").insert({
+          "clase_id":       clase["id"],
+          "cliente_id":     cliente_id,
+          "estatus":        "Confirmada",
+          "origen":         "TotalPass",
+          "nombre_externo": None if cliente_id else nombre,
+          "email_externo":  None if cliente_id else email,
+        }).execute()
+        reserva_id = ins.data[0]["id"] if ins.data else None
+        supabase.table("totalpass_bookings").update({"estatus": "Confirmado", "reserva_id": reserva_id})\
+          .eq("slot_id", slot_id).execute()
+        print(f"⚠️ TotalPass sobrecupo: {email} registrado en la clase {clase['id']} (TotalPass no aceptó el rechazo)")
+      except Exception as e:
+        print(f"Error registrando el sobrecupo de TotalPass para {slot_id}: {e}")
+        _anotar_error(slot_id, f"Clase llena, TotalPass no aceptó el rechazo y no se pudo registrar el sobrecupo: {e}")
 
   return {"received": True, "confirmado": hay_cupo}
 
@@ -311,6 +343,7 @@ async def reintentar_totalpass_pendientes():
       await _procesar_reserva(b["slot_id"], cl[0], b.get("email"), b.get("nombre") or "")
     except Exception as e:
       print(f"Reintento TotalPass {b.get('slot_id')} falló: {e}")
+      _anotar_error(b.get("slot_id"), f"El reintento falló: {e}")
 
 
 @router.post("/booking/registrar-webhook")
