@@ -325,12 +325,19 @@ async def reintentar_totalpass_pendientes():
   """Cada 5 min: retoma los avisos que se quedaron a medias (sin reserva o sin confirmar en TotalPass)
   y que son de clases que todavía no empiezan."""
   ahora = datetime.now(timezone.utc)
-  filas = supabase.table("totalpass_bookings")\
-    .select("slot_id, email, nombre, clase_id, estatus")\
-    .eq("principal", True).in_("estatus", ["Procesando", "Pendiente"])\
-    .gte("created_at", (ahora - timedelta(days=3)).isoformat())\
-    .lte("created_at", (ahora - timedelta(minutes=2)).isoformat())\
-    .limit(50).execute().data or []
+  def _base():
+    return supabase.table("totalpass_bookings")\
+      .select("slot_id, email, nombre, clase_id, estatus")\
+      .eq("principal", True).in_("estatus", ["Procesando", "Pendiente"])\
+      .gte("created_at", (ahora - timedelta(days=3)).isoformat())\
+      .lte("created_at", (ahora - timedelta(minutes=2)).isoformat())
+  # Primero las que NO tienen reserva en el CRM (las que de verdad se perdieron). Antes se tomaban 50 al azar
+  # de entre cientos de avisos "Pendiente" que ya tienen reserva y solo esperan la confirmación de TotalPass,
+  # así que una reserva perdida podía no tocarle nunca.
+  sin_reserva = _base().is_("reserva_id", "null").order("created_at").limit(50).execute().data or []
+  # Después, las más recientes que tienen reserva pero TotalPass aún no les acepta la confirmación
+  con_reserva = _base().not_.is_("reserva_id", "null").order("created_at", desc=True).limit(20).execute().data or []
+  filas = sin_reserva + con_reserva
   for b in filas:
     try:
       cl = supabase.table("clases").select("id, capacidad_max, sucursal_id, horario, estado")\
