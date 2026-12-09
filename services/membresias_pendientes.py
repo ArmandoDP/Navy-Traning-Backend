@@ -19,28 +19,67 @@ def _ts(fecha: str) -> int:
 
 
 # ─── 1. Que Stripe cobre la renovación hasta que termine el periodo real ─────
+def _suscripcion_terminada(e: Exception) -> bool:
+  """Stripe dice que la suscripción ya no existe o está cancelada: no hay nada que mover y no tiene caso reintentar."""
+  txt = f"{getattr(e, 'code', '')} {getattr(e, 'user_message', '') or ''} {e}".lower()
+  return "resource_missing" in txt or "no such subscription" in txt or "canceled subscription" in txt
+
+
+def _avisar_error_sincronizacion(m: dict, motivo: str):
+  """Deja constancia en el registro de actividad (máximo una vez al día por membresía) para que no pase en silencio."""
+  try:
+    desde = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
+    ya = supabase.table("actividad_log").select("id").eq("tipo", "stripe_sincronizacion_fallida")\
+      .gte("created_at", desde).eq("metadata->>membresia_id", m["id"]).limit(1).execute().data
+    if ya:
+      return
+    supabase.table("actividad_log").insert({
+      "tipo": "stripe_sincronizacion_fallida", "tabla": "membresias", "accion": "UPDATE",
+      "descripcion": f"No se pudo mover el cobro de Stripe al {m.get('fecha_fin')} ({m['stripe_subscription_id']}): {motivo}",
+      "metadata": {"membresia_id": m["id"], "suscripcion": m["stripe_subscription_id"], "fecha_fin": m.get("fecha_fin")},
+    }).execute()
+  except Exception as e:
+    print("No se pudo registrar el error de sincronización:", e)
+
+
 async def sincronizar_stripe_membresias():
+  # 200 por vuelta: las que fallan se quedan pendientes y se reintentan, así que no deben tapar a las demás
   r = supabase.table("membresias").select("id, fecha_fin, stripe_subscription_id, stripe_cuenta")\
     .eq("stripe_sincronizada", False).in_("estatus", ["Activa", "Pausada"])\
-    .not_.is_("stripe_subscription_id", "null").limit(50).execute()
+    .not_.is_("stripe_subscription_id", "null").limit(200).execute()
   for m in (r.data or []):
+    def marcar():
+      supabase.table("membresias").update({"stripe_sincronizada": True}).eq("id", m["id"]).execute()
     try:
       # Sin fecha de fin no hay nada que mover en Stripe: se marca y se sigue con las demás
       if not m.get("fecha_fin"):
-        supabase.table("membresias").update({"stripe_sincronizada": True}).eq("id", m["id"]).execute()
+        marcar()
         continue
       fin = _ts(m["fecha_fin"])
-      if fin > datetime.now(timezone.utc).timestamp() + 3600:
-        with usar_cuenta(m.get("stripe_cuenta")):
-          stripe.Subscription.modify(m["stripe_subscription_id"], trial_end=fin, proration_behavior="none")
-        print(f"🗓  Stripe: siguiente cobro de {m['stripe_subscription_id']} movido al {m['fecha_fin']}")
-      supabase.table("membresias").update({"stripe_sincronizada": True}).eq("id", m["id"]).execute()
+      if fin <= datetime.now(timezone.utc).timestamp() + 3600:
+        # La fecha ya llegó (o llega en menos de una hora): Stripe no se mueve; se deja constancia
+        print(f"Stripe {m['stripe_subscription_id']}: fecha_fin {m['fecha_fin']} ya llegó, no se mueve el cobro")
+        marcar()
+        continue
+      with usar_cuenta(m.get("stripe_cuenta")):
+        sub = stripe.Subscription.modify(m["stripe_subscription_id"], trial_end=fin, proration_behavior="none")
+      # Solo cuenta como sincronizada si Stripe de verdad quedó con esa fecha de cobro
+      if abs(int(sub["trial_end"] or 0) - fin) > 60:
+        raise ValueError(f"Stripe respondió pero su siguiente cobro quedó en {sub['trial_end']}, no en {fin}")
+      print(f"🗓  Stripe: siguiente cobro de {m['stripe_subscription_id']} movido al {m['fecha_fin']}")
+      marcar()
     except stripe.error.InvalidRequestError as e:
-      # Suscripción cancelada o inexistente: no hay nada que mover
-      print(f"Stripe {m['stripe_subscription_id']}: {e.user_message or e}")
-      supabase.table("membresias").update({"stripe_sincronizada": True}).eq("id", m["id"]).execute()
+      if _suscripcion_terminada(e):
+        # Cancelada o inexistente: no hay nada que mover en Stripe
+        print(f"Stripe {m['stripe_subscription_id']}: {e.user_message or e}")
+        marcar()
+      else:
+        # Stripe rechazó el cambio: NO se marca como sincronizada, se avisa y se reintenta en la siguiente vuelta
+        print(f"Stripe {m['stripe_subscription_id']} rechazó el cambio: {e.user_message or e}")
+        _avisar_error_sincronizacion(m, str(e.user_message or e))
     except Exception as e:
       print("Error sincronizando Stripe:", e)
+      _avisar_error_sincronizacion(m, str(e))
 
 
 # ─── 2. Activar las que llevan demasiado tiempo en espera ───────────────────
