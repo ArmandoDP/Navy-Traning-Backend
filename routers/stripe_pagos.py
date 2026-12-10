@@ -505,6 +505,8 @@ async def _procesar(event):
     return
 
   if tipo == "payment_intent.succeeded":
+    # Si antes falló con otra tarjeta y al final sí pasó (el cliente lo reintentó en la app), ya no es un pago fallido
+    _quitar_fallido_de_compra(obj["id"])
     await _pi_exitoso(stripe.PaymentIntent.retrieve(obj["id"], expand=["latest_charge"]))
     return
   if tipo == "payment_intent.payment_failed":
@@ -512,12 +514,26 @@ async def _procesar(event):
     if pi_meta.get("flujo") == "sheet":
       supabase.table("pagos").update({"estatus": "Fallido"})\
         .eq("stripe_payment_intent_id", obj["id"]).eq("estatus", "Pendiente").execute()
+    # Compras de la app y cobros del CRM con tarjeta guardada (las renovaciones se registran en invoice.payment_failed)
+    if pi_meta.get("cliente_id") and not obj.get("invoice"):
+      err = obj.get("last_payment_error") or {}
+      _registrar_fallido(
+        cliente_id=pi_meta["cliente_id"], monto=(obj.get("amount") or 0) / 100,
+        concepto=obj.get("description") or ("Penalización No Show" if pi_meta.get("tipo") == "penalizacion" else pi_meta.get("concepto") or "Compra"),
+        sucursal_id=pi_meta.get("sucursal_id"), motivo=_motivo_fallo(err), pi_id=obj["id"],
+        origen="compra" if pi_meta.get("flujo") == "sheet" else "cargo")
     return
   if tipo == "setup_intent.succeeded":
     await _setup_exitoso(stripe.SetupIntent.retrieve(obj["id"]))
     return
 
   if tipo == "invoice.paid":
+    if obj.get("billing_reason") == "subscription_create":   # la compra falló y luego sí pasó: no es pago fallido
+      try:
+        supabase.table("pagos").delete().eq("stripe_invoice_id", obj["id"]).eq("estatus", "Fallido")\
+          .contains("metadata", {"origen_fallo": "compra"}).execute()
+      except Exception as e:
+        print("pago fallido (quitar):", e)
     await _factura_pagada(stripe.Invoice.retrieve(obj["id"], expand=["subscription", "charge"]))
   elif tipo == "invoice.payment_failed":
     await _factura_fallida(stripe.Invoice.retrieve(obj["id"], expand=["subscription"]))
@@ -621,6 +637,21 @@ async def _factura_fallida(inv):
   cliente_id = meta.get("cliente_id")
   if not cliente_id:
     return
+
+  # Que quede en la tabla de pagos como Fallido (Finanzas, Clientes y el reporte de Pagos fallidos leen de ahí)
+  err = {}
+  pi_id = inv.get("payment_intent") if isinstance(inv.get("payment_intent"), str) else (inv.get("payment_intent") or {}).get("id")
+  if pi_id:
+    try:
+      err = stripe.PaymentIntent.retrieve(pi_id).get("last_payment_error") or {}
+    except Exception:
+      pass
+  _registrar_fallido(
+    cliente_id=cliente_id, monto=(inv.amount_due or 0) / 100,
+    concepto=(sub.get("description") if sub else None) or "Renovación de plan",
+    sucursal_id=meta.get("sucursal_id"), motivo=_motivo_fallo(err), pi_id=pi_id, invoice_id=inv.id,
+    subscription_id=sub.id if sub else None, intentos=inv.attempt_count or 1,
+    origen="compra" if inv.get("billing_reason") == "subscription_create" else "renovacion")
   cli = _uno("clientes", "nombre_completo, email", id=cliente_id) or {}
   nombre = (cli.get("nombre_completo") or "").split()[0] if cli.get("nombre_completo") else ""
 
@@ -646,6 +677,64 @@ async def _factura_fallida(inv):
   await correo_simple(cli.get("email"), nombre, "No pudimos cobrar tu renovación",
     "Intentamos renovar tu plan pero tu banco rechazó el cobro. Entra a la app, en <b>Perfil → Métodos de pago</b>, "
     "y actualiza tu tarjeta. Mantienes tu acceso 3 días mientras lo resuelves.")
+
+
+# ─── Pagos fallidos: que queden en la tabla de pagos ─────────────────────────
+MOTIVOS = {
+  "insufficient_funds": "Fondos insuficientes", "expired_card": "Tarjeta vencida", "incorrect_cvc": "CVC incorrecto",
+  "card_declined": "El banco rechazó el cobro", "generic_decline": "El banco rechazó el cobro",
+  "do_not_honor": "El banco no autorizó el cobro", "lost_card": "Tarjeta reportada como perdida",
+  "stolen_card": "Tarjeta reportada como robada", "fraudulent": "El banco lo marcó como sospechoso",
+  "authentication_required": "El banco pidió autenticación (3D Secure) y no se completó",
+  "processing_error": "Error del banco al procesar", "incorrect_number": "Número de tarjeta incorrecto",
+  "card_not_supported": "La tarjeta no acepta este tipo de cobro", "currency_not_supported": "La tarjeta no acepta pesos",
+  "pickup_card": "El banco pidió retener la tarjeta", "restricted_card": "Tarjeta restringida por el banco",
+  "transaction_not_allowed": "El banco no permite este tipo de cobro", "try_again_later": "El banco pidió intentar más tarde",
+  "withdrawal_count_limit_exceeded": "La tarjeta llegó a su límite", "card_velocity_exceeded": "La tarjeta llegó a su límite",
+}
+
+
+def _motivo_fallo(err) -> str:
+  err = err or {}
+  codigo = err.get("decline_code") or err.get("code") or ""
+  return MOTIVOS.get(codigo) or (f"El banco rechazó el cobro ({codigo})" if codigo else "El banco rechazó el cobro")
+
+
+def _registrar_fallido(cliente_id, monto, concepto, sucursal_id, motivo, pi_id=None, invoice_id=None,
+                       subscription_id=None, intentos=1, origen="compra"):
+  """Guarda (o pone al día) el pago fallido. Uno por factura o por intento de cobro: si Stripe lo reintenta,
+  se actualiza el mismo renglón con el número de intentos y el último motivo."""
+  try:
+    if not sucursal_id:
+      c = _uno("clientes", "sucursal_id", id=cliente_id) or {}
+      sucursal_id = c.get("sucursal_id")
+    q = supabase.table("pagos").select("id, intentos_cobro").eq("estatus", "Fallido")
+    q = q.eq("stripe_invoice_id", invoice_id) if invoice_id else q.eq("stripe_payment_intent_id", pi_id)
+    previo = (q.limit(1).execute().data or [None])[0] if (invoice_id or pi_id) else None
+    if previo:
+      supabase.table("pagos").update({
+        "motivo_fallo": motivo, "intentos_cobro": max(int(intentos or 1), (previo.get("intentos_cobro") or 1) + (0 if invoice_id else 1)),
+      }).eq("id", previo["id"]).execute()
+      return
+    supabase.table("pagos").insert({
+      "cliente_id": cliente_id, "sucursal_id": sucursal_id, "monto": monto, "concepto": concepto,
+      "estatus": "Fallido", "es_fallido": True, "motivo_fallo": motivo, "intentos_cobro": int(intentos or 1),
+      "metodo_pago": "Tarjeta", "canal": "Stripe", "fecha_pago": datetime.now(CDMX).isoformat(),
+      "stripe_payment_intent_id": pi_id, "stripe_invoice_id": invoice_id, "stripe_subscription_id": subscription_id,
+      "stripe_cuenta": cuenta_actual(), "metadata": {"origen_fallo": origen},
+    }).execute()
+    print(f"❌ Pago fallido registrado: {concepto} ${monto:,.2f} · {motivo}")
+  except Exception as e:
+    print(f"💥 No se pudo registrar el pago fallido ({pi_id or invoice_id}): {e}")
+
+
+def _quitar_fallido_de_compra(pi_id: str):
+  """Una compra en la app que falló y luego pasó con el mismo intento: no se cuenta como pago fallido."""
+  try:
+    supabase.table("pagos").delete().eq("stripe_payment_intent_id", pi_id).eq("estatus", "Fallido")\
+      .contains("metadata", {"origen_fallo": "compra"}).execute()
+  except Exception as e:
+    print("pago fallido (quitar):", e)
 
 
 def _suscripcion_cancelada(sub_id: str):
