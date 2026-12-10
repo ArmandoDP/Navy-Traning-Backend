@@ -25,7 +25,7 @@ def staff_de_sesion(request: Request, roles: list[str] | None = None) -> dict:
     return {"id": None, "nombre": "Sistema", "primer_apellido": "", "rol": "direccion"}
   email = email_de_sesion(request)
   st = supabase.table("staff").select("id, nombre, primer_apellido, rol, estatus")\
-    .ilike("email", email).limit(1).execute()
+    .ilike("email", email).order("estatus").limit(1).execute()   # con correo repetido, la fila Activa primero
   if not st.data or st.data[0].get("estatus") != "Activo":
     raise HTTPException(status_code=403, detail="Solo staff activo")
   if roles and st.data[0].get("rol") not in roles:
@@ -41,7 +41,7 @@ def autorizar_cliente(request: Request, cliente_id: str) -> None:
   cli = supabase.table("clientes").select("email").eq("id", cliente_id).limit(1).execute()
   if cli.data and (cli.data[0].get("email") or "").lower() == email:
     return
-  st = supabase.table("staff").select("estatus").ilike("email", email).limit(1).execute()
+  st = supabase.table("staff").select("estatus").ilike("email", email).order("estatus").limit(1).execute()
   if st.data and st.data[0].get("estatus") == "Activo":
     return
   raise HTTPException(status_code=403, detail="No autorizado")
