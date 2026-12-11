@@ -68,6 +68,7 @@ REPORTES = {
   "fallidos":    {"filtros": ["estado"]},
   "clases":      {"filtros": ["coach"]},
   "plataformas": {"filtros": ["plataforma"]},
+  "calificaciones": {"filtros": ["coach", "estrellas"]},
   "nomina":      {"filtros": ["estado"], "solo_direccion": True},
 }
 
