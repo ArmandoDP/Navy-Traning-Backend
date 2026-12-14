@@ -603,6 +603,63 @@ async def _suscripcion_creada(s, meta):
       f"Tu plan se renovará automáticamente el {inicio}. No se te cobra nada hoy.", {"tipo": "renovacion_activada"})
 
 
+def _id_cliente_stripe(inv) -> str | None:
+  cus = inv.customer
+  return cus if isinstance(cus, str) else getattr(cus, "id", None)
+
+
+def _identificar_suscripcion(inv, sub) -> dict | None:
+  """Renovación de una suscripción que nació fuera del CRM (formulario de Webflow) y no trae los datos de Navy.
+  Se reconoce por el cliente de Stripe que ya quedó registrado en sus pagos o en su ficha, y solo si es UNA persona.
+  Solo renovaciones (nunca una compra nueva). Deja los datos en la suscripción para que la siguiente ya llegue identificada."""
+  try:
+    if inv.billing_reason != "subscription_cycle":
+      return None
+    cus = _id_cliente_stripe(inv)
+    if not cus:
+      return None
+    ids = set()
+    for tabla, col, campo in (("pagos", "cliente_stripe_id", "cliente_id"), ("pagos", "stripe_customer_id", "cliente_id"),
+                              ("clientes", "stripe_customer_id", "id")):
+      for f in supabase.table(tabla).select(campo).eq(col, cus).limit(5).execute().data or []:
+        ids.add(f.get(campo))
+    ids.discard(None)
+    if len(ids) != 1:
+      return None
+    cliente_id = ids.pop()
+    m = (supabase.table("membresias").select("paquete_id, sucursal_id").eq("cliente_id", cliente_id)
+         .neq("estatus", "Cancelada").not_.is_("paquete_id", "null").order("created_at", desc=True).limit(1).execute().data or [None])[0]
+    if not m:
+      return None
+    meta = {"tipo": "paquete", "cliente_id": cliente_id, "paquete_id": m["paquete_id"], "origen": "renovacion"}
+    if m.get("sucursal_id"):
+      meta["sucursal_id"] = m["sucursal_id"]
+    stripe.Subscription.modify(sub.id, metadata={**dict(sub.metadata or {}), **meta})
+    print(f"🔗 Factura {inv.id}: suscripción {sub.id} reconocida por el cliente de Stripe {cus} → cliente {cliente_id}")
+    return meta
+  except Exception as e:
+    print("No se pudo identificar la suscripción:", e)
+    return None
+
+
+def _alerta_cobro_sin_identificar(inv):
+  print("Factura sin metadata de Navy:", inv.id)
+  try:
+    ya = supabase.table("alertas").select("id").eq("tipo", "cobro_sin_identificar").eq("metadata->>invoice_id", inv.id).limit(1).execute().data
+    if ya:
+      return
+    supabase.table("alertas").insert({
+      "tipo": "cobro_sin_identificar", "categoria": "operacion",
+      "titulo": "Cobro de Stripe sin cliente identificado",
+      "descripcion": f"Stripe cobró ${(inv.amount_paid or 0) / 100:,.0f} a {inv.customer_email or _id_cliente_stripe(inv)} "
+                     f"y no se pudo ligar a un cliente del CRM (factura {inv.id}). Hay que registrar el pago y extender su plan a mano.",
+      "metadata": {"invoice_id": inv.id, "stripe_customer": _id_cliente_stripe(inv), "email": inv.customer_email,
+                   "monto": (inv.amount_paid or 0) / 100},
+    }).execute()
+  except Exception as e:
+    print("No se pudo crear la alerta de cobro sin identificar:", e)
+
+
 async def _factura_pagada(inv):
   sub = inv.subscription
   if not sub or (inv.amount_paid or 0) <= 0:
@@ -616,8 +673,10 @@ async def _factura_pagada(inv):
     meta = {**meta, "tipo": "paquete", "cliente_id": cliente_id, "origen": "link"}
     stripe.Subscription.modify(sub.id, metadata=meta)
   if not meta.get("cliente_id") or not meta.get("paquete_id"):
-    print("Factura sin metadata de Navy:", inv.id)
-    return
+    meta = _identificar_suscripcion(inv, sub) or {}
+    if not meta.get("cliente_id") or not meta.get("paquete_id"):
+      _alerta_cobro_sin_identificar(inv)      # que no pase en silencio: queda una alerta para revisarlo
+      return
   periodo_fin = inv.lines.data[0].period.end if inv.lines and inv.lines.data else None
   await activar_paquete(
     cliente_id=meta["cliente_id"], paquete_id=meta["paquete_id"], monto=inv.amount_paid / 100,
