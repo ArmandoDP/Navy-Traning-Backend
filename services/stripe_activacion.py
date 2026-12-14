@@ -111,11 +111,15 @@ async def activar_paquete(*, cliente_id: str, paquete_id: str, monto: float, suc
                           subscription_id: str | None = None, receipt_url: str | None = None,
                           fecha_fin_stripe: date | None = None, es_renovacion: bool = False,
                           comision: float | None = None) -> dict:
-  # Idempotencia
-  if invoice_id and _uno("pagos", "id", stripe_invoice_id=invoice_id):
-    return {"ok": True, "duplicado": True}
+  # Idempotencia: solo cuenta un pago ya procesado. Un cobro que FALLÓ y luego se pagó en un reintento de Stripe
+  # (mismo invoice_id) NO es duplicado: ese renglón fallido se convierte en el pago completado.
   pago_previo = None
-  if session_id:
+  if invoice_id:
+    por_factura = _uno("pagos", "id, estatus", stripe_invoice_id=invoice_id)
+    if por_factura and por_factura.get("estatus") != "Fallido":
+      return {"ok": True, "duplicado": True}
+    pago_previo = por_factura
+  if session_id and not pago_previo:
     pago_previo = _uno("pagos", "id, estatus", stripe_checkout_session_id=session_id)
   if not pago_previo and payment_intent_id:
     pago_previo = _uno("pagos", "id, estatus", stripe_payment_intent_id=payment_intent_id)
@@ -161,7 +165,8 @@ async def activar_paquete(*, cliente_id: str, paquete_id: str, monto: float, suc
     "metadata":                   {"origen": origen, "paquete_id": paquete_id, "subscription_id": subscription_id},
     "stripe_cuenta":              cuenta_actual(),     # en qué cuenta de Stripe quedó (para reembolsos)
   }
-  if pago_previo:  # OXXO que ya estaba pendiente
+  if pago_previo:  # OXXO pendiente, o cobro fallido que se pagó en un reintento
+    pago.update({"es_fallido": False, "motivo_fallo": None})
     fila_pago = supabase.table("pagos").update(pago).eq("id", pago_previo["id"]).execute().data
   else:
     fila_pago = supabase.table("pagos").insert(pago).execute().data
