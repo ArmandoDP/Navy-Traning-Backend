@@ -107,7 +107,7 @@ async def startup():
   scheduler.add_job(check_clases_en_curso,         'cron', minute='*/15')
   scheduler.add_job(sincronizar_stripe_membresias, 'interval', minutes=10)
   # (apagado) activar_membresias_por_tiempo: ya ningún plan se activa solo; corre desde la primera reserva
-  scheduler.add_job(avanzar_planes,                'cron', minute=7)              # cada hora: cierra planes terminados y entra el siguiente de la fila
+  scheduler.add_job(avanzar_planes,                'cron', minute='2,12,22,32,42,52')  # cada 10 min: cierra planes terminados y entra el siguiente de la fila
   scheduler.add_job(avisar_vencimientos_migracion, 'cron', hour=16, minute=0)    # 10:00 CDMX: "tu paquete de EasyFit termina"
   scheduler.add_job(reanudar_pausas_vencidas,      'cron', hour=6,  minute=2)    # 00:02 CDMX: termina la pausa
   scheduler.add_job(invitar_a_reservar,            'cron', hour=16, minute=0)    # 10:00 CDMX
