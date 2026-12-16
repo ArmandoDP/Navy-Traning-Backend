@@ -85,7 +85,7 @@ async def opciones(clase_id: str, request: Request):
   c = _clase(clase_id, s)
   coaches = supabase.table("staff")\
     .select("id, nombre, primer_apellido, nivel, email, staff_sucursales(sucursal_id), sucursal_asignada_id")\
-    .eq("tipo", "Coach").eq("estatus", "Activo").order("nombre").execute().data or []
+    .or_('tipo.eq.Coach,tipo_pago.eq."Fijo + clases"').eq("estatus", "Activo").order("nombre").execute().data or []   # coaches y quien también da clases
   ocupados = _ocupados(c)
   lista = []
   for x in coaches:
