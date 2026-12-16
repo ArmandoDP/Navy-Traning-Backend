@@ -43,6 +43,50 @@ def _log(staff: dict, cli: dict, tipo: str, descripcion: str, metadata: dict):
     print("log cobros:", e)
 
 
+def _sub_viva(sub_id: str | None) -> bool:
+  """¿Esa suscripción todavía le va a cobrar? (activa, en prueba o con pago pendiente y sin cancelar)"""
+  if not sub_id:
+    return False
+  try:
+    with usar_cuenta(cuenta_de_suscripcion(sub_id)):
+      sub = stripe.Subscription.retrieve(sub_id)
+    return sub.status in ("active", "trialing", "past_due") and not sub.get("cancel_at_period_end")
+  except Exception as e:
+    print("sub viva:", e)
+    return False
+
+
+def _cancelar_sub_vieja(sub_id: str | None, cliente_id: str, nueva: str | None = None):
+  """Al cambiar de plan hoy: la suscripción del plan anterior se cancela para que no le cobre doble."""
+  if not sub_id or sub_id == nueva:
+    return
+  try:
+    with usar_cuenta(cuenta_de_suscripcion(sub_id)):
+      cancelar = getattr(stripe.Subscription, "cancel", None) or stripe.Subscription.delete
+      cancelar(sub_id)
+  except Exception as e:
+    print(f"cancelar suscripción anterior {sub_id}:", e)
+  if not nueva:
+    supabase.table("clientes").update({"stripe_subscription_id": None}).eq("id", cliente_id).eq("stripe_subscription_id", sub_id).execute()
+
+
+def _cortar_plan(memb: dict, hoy: str, nuevo: str):
+  """El plan actual termina hoy porque el nuevo empieza hoy."""
+  nota = f"Terminó antes: el {hoy} se cambió a {nuevo}."
+  supabase.table("membresias").update({
+    "estatus": "Vencida", "fecha_fin": hoy, "renovacion_cancelada": True,
+    "notas": f"{memb.get('notas')}\n{nota}" if memb.get("notas") else nota,
+  }).eq("id", memb["id"]).execute()
+
+
+def _restaurar_plan(memb: dict):
+  """Si el cobro falló, el plan actual regresa como estaba."""
+  supabase.table("membresias").update({
+    "estatus": memb.get("estatus"), "fecha_fin": memb.get("fecha_fin"),
+    "renovacion_cancelada": memb.get("renovacion_cancelada"), "notas": memb.get("notas"),
+  }).eq("id", memb["id"]).execute()
+
+
 def _url_pago(solicitud_id: str) -> str:
   return f"{BACKEND_PUBLIC_URL}/cobros/solicitudes/{solicitud_id}/pagar"
 
@@ -74,11 +118,17 @@ async def opciones(cliente_id: str, request: Request):
 
 
 # ─── Cobrar un paquete a la tarjeta guardada ────────────────────────────────
+# empieza = "al_terminar" (default): si ya tiene plan, el nuevo arranca cuando termine el actual
+#             · recurrente: hoy NO se cobra; Stripe cobra solo ese día
+#             · pago único: se cobra hoy y queda en fila
+#           = "hoy": se cobra hoy y el nuevo plan arranca hoy; el actual se termina hoy
+#             (y si tenía cobro automático, se cancela para que no le cobre doble)
 @router.post("/paquete-tarjeta")
 async def paquete_tarjeta(request: Request):
   staff = staff_de_sesion(request)
   b = await request.json()
   cliente_id, paquete_id = b.get("cliente_id"), b.get("paquete_id")
+  empieza = "hoy" if b.get("empieza") == "hoy" else "al_terminar"
   cli = _uno("clientes", "id, nombre_completo, email, sucursal_id", id=cliente_id)
   if not cli or not paquete_id:
     raise HTTPException(status_code=400, detail="Faltan el cliente o el paquete")
@@ -94,56 +144,82 @@ async def paquete_tarjeta(request: Request):
   paq, monto, memb, customer, meta = c["paq"], c["monto"], c["memb"], c["customer"], c["meta"]
   etiqueta = f"{tarjeta['marca']} •••• {tarjeta['ultimos4']}" if tarjeta.get("ultimos4") else "su tarjeta"
 
-  if paq.get("es_recurrente"):
-    extra = {"default_payment_method": tarjeta["id"], "off_session": True, "payment_behavior": "error_if_incomplete"}
-    inicio = ss._trial_end(memb)
-    if inicio:
-      extra["trial_end"] = inicio
-    try:
-      sub = ss.crear_suscripcion(customer, paq, monto, meta, **extra)
-    except stripe.error.CardError as e:
-      raise HTTPException(status_code=402, detail=(e.user_message or "La tarjeta fue rechazada") +
-                          ". Puedes enviarle el cobro a su app para que pague con otra tarjeta.")
-    supabase.table("clientes").update({"stripe_subscription_id": sub.id, "stripe_subscription_cuenta": cuenta_actual()}).eq("id", cliente_id).execute()
-    if inicio:
-      fecha = datetime.fromtimestamp(inicio, CDMX).strftime("%d/%m/%Y")
-      if memb:
-        supabase.table("membresias").update({"stripe_subscription_id": sub.id, "renovacion_cancelada": False, "stripe_cuenta": cuenta_actual()})\
-          .eq("id", memb["id"]).execute()
-      await push_cliente(cliente_id, "🔄 Renovación activada",
-        f"Tu {paq['nombre']} se cobrará a tu {etiqueta} el {fecha}, cuando termine tu plan actual.",
-        {"tipo": "renovacion_activada"})
-      _log(staff, cli, "cobro_tarjeta", f"programó {paq['nombre']} (${monto:,.2f}) a {etiqueta} para el {fecha}",
-           {"paquete_id": paquete_id, "monto": monto, "programado": fecha})
-      return {"ok": True, "programado": fecha, "metodo": etiqueta, "monto": monto, "recurrente": True}
-    # Se cobró ya: el webhook de la factura activa el plan y manda el comprobante
-    _log(staff, cli, "cobro_tarjeta", f"cobró {paq['nombre']} (${monto:,.2f}) a {etiqueta}",
-         {"paquete_id": paquete_id, "monto": monto, "suscripcion": sub.id})
-    return {"ok": True, "metodo": etiqueta, "monto": monto, "recurrente": True}
+  hoy = datetime.now(CDMX).date().isoformat()
+  actual = _uno("membresias", "id, fecha_fin, estatus, notas, stripe_subscription_id, renovacion_cancelada",
+                id=memb["id"]) if memb and memb.get("id") else None
+  reemplaza = empieza == "hoy" and actual is not None
+  sub_vieja = actual.get("stripe_subscription_id") if actual else None
+
+  # Ya tiene cobro automático vivo y se intenta programar otro al terminar: sería un cobro doble
+  if paq.get("es_recurrente") and not reemplaza and actual and not actual.get("renovacion_cancelada") and _sub_viva(sub_vieja):
+    fin = actual.get("fecha_fin")
+    cuando = datetime.fromisoformat(fin).strftime("%d/%m/%Y") if fin else "al terminar su plan"
+    raise HTTPException(status_code=400, detail=(
+      f"Ya tiene cobro automático: su tarjeta se cobra sola el {cuando}. No hace falta volver a cobrarle. "
+      "Si quiere cambiar de plan ya, elige que el nuevo plan empiece hoy."))
+
+  if reemplaza:
+    _cortar_plan(actual, hoy, paq["nombre"])
 
   try:
-    pi = stripe.PaymentIntent.create(
-      amount=ss.centavos(monto), currency="mxn", customer=customer, payment_method=tarjeta["id"],
-      off_session=True, confirm=True, description=f"{paq['nombre']} — Navy Training Center",
-      metadata=ss._meta({**meta, "flujo": "crm_tarjeta"}), expand=["latest_charge"],
-    )
-  except stripe.error.CardError as e:
-    autorizacion = (e.code == "authentication_required")
-    raise HTTPException(status_code=402, detail=(
-      "El banco pidió que el cliente autorice el pago. Envíale el cobro a su app." if autorizacion
-      else (e.user_message or "La tarjeta fue rechazada") + ". Puedes enviarle el cobro a su app."))
-  if pi.status != "succeeded":
-    raise HTTPException(status_code=402, detail="El banco pidió que el cliente autorice el pago. Envíale el cobro a su app.")
+    if paq.get("es_recurrente"):
+      extra = {"default_payment_method": tarjeta["id"], "off_session": True, "payment_behavior": "error_if_incomplete"}
+      inicio = None if reemplaza else ss._trial_end(memb)
+      if inicio:
+        extra["trial_end"] = inicio
+      try:
+        sub = ss.crear_suscripcion(customer, paq, monto, meta, **extra)
+      except stripe.error.CardError as e:
+        raise HTTPException(status_code=402, detail=(e.user_message or "La tarjeta fue rechazada") +
+                            ". Puedes enviarle el cobro a su app para que pague con otra tarjeta.")
+      supabase.table("clientes").update({"stripe_subscription_id": sub.id, "stripe_subscription_cuenta": cuenta_actual()}).eq("id", cliente_id).execute()
+      if inicio:
+        fecha = datetime.fromtimestamp(inicio, CDMX).strftime("%d/%m/%Y")
+        if memb:
+          supabase.table("membresias").update({"stripe_subscription_id": sub.id, "renovacion_cancelada": False, "stripe_cuenta": cuenta_actual()})\
+            .eq("id", memb["id"]).execute()
+        await push_cliente(cliente_id, "🔄 Renovación activada",
+          f"Tu {paq['nombre']} se cobrará a tu {etiqueta} el {fecha}, cuando termine tu plan actual.",
+          {"tipo": "renovacion_activada"})
+        _log(staff, cli, "cobro_tarjeta", f"programó {paq['nombre']} (${monto:,.2f}) a {etiqueta} para el {fecha}",
+             {"paquete_id": paquete_id, "monto": monto, "programado": fecha})
+        return {"ok": True, "programado": fecha, "metodo": etiqueta, "monto": monto, "recurrente": True}
+      # Se cobró ya: el webhook de la factura activa el plan y manda el comprobante
+      if reemplaza:
+        _cancelar_sub_vieja(sub_vieja, cliente_id, nueva=sub.id)
+      _log(staff, cli, "cobro_tarjeta", f"cobró {paq['nombre']} (${monto:,.2f}) a {etiqueta}" + (" (empieza hoy)" if reemplaza else ""),
+           {"paquete_id": paquete_id, "monto": monto, "suscripcion": sub.id, "empieza": empieza})
+      return {"ok": True, "metodo": etiqueta, "monto": monto, "recurrente": True, "empieza": empieza}
 
+    try:
+      pi = stripe.PaymentIntent.create(
+        amount=ss.centavos(monto), currency="mxn", customer=customer, payment_method=tarjeta["id"],
+        off_session=True, confirm=True, description=f"{paq['nombre']} — Navy Training Center",
+        metadata=ss._meta({**meta, "flujo": "crm_tarjeta"}), expand=["latest_charge"],
+      )
+    except stripe.error.CardError as e:
+      autorizacion = (e.code == "authentication_required")
+      raise HTTPException(status_code=402, detail=(
+        "El banco pidió que el cliente autorice el pago. Envíale el cobro a su app." if autorizacion
+        else (e.user_message or "La tarjeta fue rechazada") + ". Puedes enviarle el cobro a su app."))
+    if pi.status != "succeeded":
+      raise HTTPException(status_code=402, detail="El banco pidió que el cliente autorice el pago. Envíale el cobro a su app.")
+  except Exception:
+    if reemplaza:
+      _restaurar_plan(actual)     # no se cobró: su plan actual regresa como estaba
+    raise
+
+  if reemplaza:
+    _cancelar_sub_vieja(sub_vieja, cliente_id)
   ch = pi.latest_charge
   res = await activar_paquete(
     cliente_id=cliente_id, paquete_id=paquete_id, monto=monto, sucursal_id=meta.get("sucursal_id"),
     metodo=ss.etiqueta_metodo(ch), origen="crm_tarjeta", payment_intent_id=pi.id,
     receipt_url=ch.receipt_url if ch else None, comision=ss.comision_de(ch),
   )
-  _log(staff, cli, "cobro_tarjeta", f"cobró {paq['nombre']} (${monto:,.2f}) a {etiqueta}",
-       {"paquete_id": paquete_id, "monto": monto, "payment_intent": pi.id})
-  return {"ok": True, "metodo": etiqueta, "monto": monto, "recurrente": False, "activacion": res}
+  _log(staff, cli, "cobro_tarjeta", f"cobró {paq['nombre']} (${monto:,.2f}) a {etiqueta}" + (" (empieza hoy)" if reemplaza else ""),
+       {"paquete_id": paquete_id, "monto": monto, "payment_intent": pi.id, "empieza": empieza})
+  return {"ok": True, "metodo": etiqueta, "monto": monto, "recurrente": False, "activacion": res, "empieza": empieza}
 
 
 # ─── Enviar el cobro a su app ───────────────────────────────────────────────
