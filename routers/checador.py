@@ -203,6 +203,11 @@ def _es_coach(s: dict) -> bool:
   return (s.get("tipo_pago") or "") == "Por clase"
 
 
+def _da_clases(s: dict) -> bool:
+  """Sueldo fijo + clases (ej. Manager que también es coach): checa por su turno, pero también por sus clases."""
+  return (s.get("tipo_pago") or "") == "Fijo + clases"
+
+
 def _adentro_hoy(sucursal_id: str) -> dict[str, dict]:
   """Staff con entrada confirmada hoy en la sucursal y sin salida posterior: {staff_id: checada}."""
   ini, _ = _dia_cdmx()
@@ -404,9 +409,9 @@ def _ficha(f: dict, sucursal_id: str) -> dict:
     "es_coach": es_coach, "distancia_m": f.get("distancia_m"), "dia_asignado": f.get("dia_asignado"),
     "quincena": _quincena_staff(f["staff_id"], sucursal_id),
   }
-  if es_coach:
+  if es_coach or (st.get("tipo_pago") or "") == "Fijo + clases":
     ficha["clases"] = _clases_hoy(f["staff_id"], sucursal_id)
-  else:
+  if not es_coach:
     h = _horario_semana(f["staff_id"], sucursal_id)
     ficha["horario"] = h
     if h["hoy"]:
@@ -724,8 +729,12 @@ async def escanear(body: Escaneo, request: Request):
 
   # 4. Entrada: ¿le toca?
   dia_asignado, salida_prog = None, None
-  if _es_coach(s):
-    clases = _clases_hoy(s["id"], suc_id)
+  hoy_d = _ahora().astimezone(CDMX).date()
+  bloques_hoy = [] if _es_coach(s) else bloques_del_dia(s["id"], suc_id, hoy_d)
+  clases_mx = _clases_hoy(s["id"], suc_id) if _da_clases(s) else []
+  # Fijo + clases en un día SIN turno en esta sucursal pero CON clases: checa como coach (para que se le paguen)
+  if _es_coach(s) or (clases_mx and not bloques_hoy):
+    clases = clases_mx or _clases_hoy(s["id"], suc_id)
     if not clases:
       _intento(s, suc_id, "sin_clases", "No tiene clases hoy en esta sucursal", request, body, distancia)
       return _rechazo("sin_clases", f"No tienes clases hoy en {suc['nombre']}",
@@ -744,7 +753,7 @@ async def escanear(body: Escaneo, request: Request):
                       sucursal=suc["nombre"])
   else:
     # Staff, managers y dirección: parejo, solo con turno ese día (horario de la quincena o fijo)
-    bloques = bloques_del_dia(s["id"], suc_id, _ahora().astimezone(CDMX).date())
+    bloques = bloques_hoy
     if not bloques:
       prox = _proximo_turno(s["id"], suc_id)
       _intento(s, suc_id, "sin_turno", "No tiene turno hoy en su horario", request, body, distancia)
@@ -752,11 +761,15 @@ async def escanear(body: Escaneo, request: Request):
                       f"Hoy no apareces en el horario de {suc['nombre']}. Si vienes a cubrir a alguien, pídele a tu Manager que registre tu entrada."
                       + (f" Tu próximo turno: {prox}." if prox else ""), sucursal=suc["nombre"], proximo_turno=prox)
     ahora = _ahora()
-    primera_entrada = _hora_hoy(bloques[0][0])
+    puede_desde = _hora_hoy(bloques[0][0]) - timedelta(minutes=VENTANA_TURNO_MIN)
     ultima_salida = _hora_hoy(bloques[-1][1])
-    if ahora < primera_entrada - timedelta(minutes=VENTANA_TURNO_MIN):
+    if clases_mx:
+      # También da clases hoy aquí: puede checar desde antes de su primera clase y hasta que termine la última
+      puede_desde = min(puede_desde, _dt(clases_mx[0]["horario"]) - timedelta(minutes=VENTANA_ANTES_MIN))
+      ultima_salida = max(ultima_salida, max(_dt(c["horario"]) + timedelta(minutes=c["duracion"]) for c in clases_mx))
+    if ahora < puede_desde:
       _intento(s, suc_id, "fuera_de_ventana", "Demasiado temprano para su turno", request, body, distancia)
-      desde = (primera_entrada - timedelta(minutes=VENTANA_TURNO_MIN)).astimezone(CDMX).strftime("%H:%M")
+      desde = puede_desde.astimezone(CDMX).strftime("%H:%M")
       return _rechazo("fuera_de_ventana", "Todavía es muy temprano",
                       f"Tu turno empieza a las {bloques[0][0]}. Puedes checar a partir de las {desde}.", sucursal=suc["nombre"])
     if ahora > ultima_salida:
@@ -764,6 +777,11 @@ async def escanear(body: Escaneo, request: Request):
       return _rechazo("fuera_de_ventana", "Tu turno de hoy ya terminó",
                       f"Tu turno era hasta las {bloques[-1][1]}. No se registró tu entrada.", sucursal=suc["nombre"])
     dia_asignado, salida_prog = _turno_de_hoy(s["id"], suc_id)
+    if clases_mx:
+      # Fijo + clases: si su clase termina después que su turno, su salida automática es al terminar la clase
+      fin_clases = max(_dt(c["horario"]) + timedelta(minutes=c["duracion"]) for c in clases_mx)
+      if not salida_prog or fin_clases > salida_prog:
+        salida_prog = fin_clases
 
   # Entrada registrada al instante (sin confirmación de Front Desk)
   ent = supabase.table("checadas").insert({
@@ -785,6 +803,7 @@ async def mi_dia(request: Request):
   ini, fin = _dia_cdmx()
   hoy = _ahora().astimezone(CDMX).date()
   coach = _es_coach(s)
+  mixto = _da_clases(s)          # sueldo fijo + clases: su turno y además sus clases
   tipo = (s.get("tipo") or "").lower()
   gerencia = not coach and (tipo in ("manager", "submanager", "admin") or (s.get("rol") or "").lower() in ("gerente", "admin", "direccion"))
 
@@ -803,7 +822,7 @@ async def mi_dia(request: Request):
   sucs = [x for x in (list(_sucursales_de(s)) or [s.get("sucursal_asignada_id")]) if x]
   suc_id, clases, bloques = (u["sucursal_id"] if u else None), [], []
   for cand in ([suc_id] if suc_id else []) + [x for x in sucs if x != suc_id]:
-    clases = _clases_hoy(s["id"], cand) if coach else []
+    clases = _clases_hoy(s["id"], cand) if (coach or mixto) else []
     bloques = [] if coach else bloques_del_dia(s["id"], cand, hoy)
     if clases or bloques or cand == suc_id:
       suc_id = cand
@@ -817,6 +836,7 @@ async def mi_dia(request: Request):
     "estado": estado, "checada_id": u["id"] if u else None, "hora": u["registrado_at"] if u else None,
     "clases": [{k: c[k] for k in ("id", "nombre", "horario", "duracion", "cupo", "room", "reservas")} for c in clases],
     "turno": None, "puede_desde": None, "termina": None, "proximo_turno": None,
+    "tambien_coach": mixto,        # Fijo + clases: la tarjeta muestra su turno y abajo sus clases de hoy
   }
   if u and u.get("confirmado_por") and estado == "adentro":
     q = supabase.table("staff").select("nombre").eq("id", u["confirmado_por"]).limit(1).execute().data
@@ -834,6 +854,12 @@ async def mi_dia(request: Request):
     out["proximo_turno"] = _proximo_turno(s["id"], suc_id)
   elif coach:
     out["proxima_clase"] = _proxima_clase(s["id"])
+  if mixto and clases:
+    # Fijo + clases: puede checar desde 2 h antes de su primera clase (aunque su turno empiece después)
+    desde_c = _dt(clases[0]["horario"]) - timedelta(minutes=VENTANA_ANTES_MIN)
+    fin_c = max(_dt(c["horario"]) + timedelta(minutes=c["duracion"]) for c in clases)
+    out["puede_desde"] = min([x for x in (_dt(out["puede_desde"]) if out["puede_desde"] else None, desde_c) if x]).isoformat()
+    out["termina"] = max([x for x in (_dt(out["termina"]) if out["termina"] else None, fin_c) if x]).isoformat()
 
   # Sus números de la quincena (para las pastillitas de la tarjeta del Home)
   try:
@@ -946,7 +972,8 @@ async def estado(checada_id: str, request: Request):
 
 
 def _vista_del_dia(s: dict, sucursal_id: str, checada_id: str) -> dict:
-  """Coach: sus clases con alumnos. Staff: su turno y lo que pasa hoy en la sucursal."""
+  """Coach: sus clases con alumnos. Staff: su turno y lo que pasa hoy en la sucursal.
+  Fijo + clases (ej. Manager que también es coach): su turno Y además sus clases de hoy con alumnos."""
   if _es_coach(s):
     ini_q, fin_q = _quincena()
     dadas = supabase.table("clases_impartidas").select("id", count="exact", head=True)\
@@ -960,6 +987,8 @@ def _vista_del_dia(s: dict, sucursal_id: str, checada_id: str) -> dict:
     "turno": {"entrada": ch["registrado_at"], "salida_programada": ch.get("salida_programada")},
     "sucursal_hoy": _sucursal_hoy(sucursal_id),
     "quincena": _quincena_staff(s["id"]),
+    # Fijo + clases: "Clases que das hoy" debajo de su turno (vacío para el resto del staff)
+    "mis_clases": _clases_hoy(s["id"], sucursal_id, con_alumnos=True) if _da_clases(s) else [],
   }
 
 
@@ -1191,7 +1220,7 @@ async def cerrar_salidas_olvidadas():
     cierre, gracia = None, timedelta(minutes=10)
     if e.get("salida_programada"):                              # staff con horario: su hora de salida
       cierre, gracia = _dt(e["salida_programada"]), timedelta(minutes=GRACIA_SALIDA_MIN)
-    elif ((e.get("staff") or {}).get("tipo_pago") or "") == "Por clase":
+    elif ((e.get("staff") or {}).get("tipo_pago") or "") in ("Por clase", "Fijo + clases"):   # día sin turno: al terminar su última clase
       clases = supabase.table("clases").select("horario, duracion_minutos")\
         .eq("coach_id", e["staff_id"]).eq("sucursal_id", e["sucursal_id"])\
         .gte("horario", ini_dia.isoformat()).lt("horario", fin_dia.isoformat()).neq("estado", "Cancelada")\
