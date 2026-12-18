@@ -156,6 +156,21 @@ async def totalpass_booking_webhook(request: Request):
 
     if not clase:
       print(f"Clase no encontrada para occurrence_uuid: {occurrence_uuid}")
+      # Se guarda el aviso para que no se pierda sin dejar rastro (recepción lo ve en totalpass_bookings).
+      # No se reintenta: el reintento solo toma 'Procesando'/'Pendiente' y esta fila no tiene clase.
+      try:
+        supabase.table("totalpass_bookings").insert({
+          "slot_id":         slot_id,
+          "email":           email,
+          "nombre":          nombre,
+          "occurrence_uuid": str(occurrence_uuid),
+          "estatus":         "Sin clase",
+          "principal":       True,
+          "error":           "Clase no encontrada en Navy para este horario de TotalPass",
+          "metadata":        body,
+        }).execute()
+      except Exception as e:
+        print(f"No se pudo guardar el aviso sin clase {slot_id}: {e}")
       return { "received": True, "error": "Clase no encontrada" }
 
     # Apartar el slot: si el mismo aviso llega dos veces al mismo tiempo, el segundo choca
