@@ -58,6 +58,10 @@ async def confirmar_slot(slot_id: str, token: str, state: str, reason: str = "re
       print(f"confirmar_slot ({state}): {res.status_code} {res.text[:100]}")
       if res.status_code < 300:
         return True
+      # Sucursal con confirmación automática en TotalPass: el lugar ya está confirmado de su lado.
+      # Para "confirmed" eso es éxito; para "denied" no (la persona conserva su lugar → se registra sobrecupo).
+      if "doesn't allow slot confirmation" in (res.text or "").lower():
+        return state == "confirmed"
       if 400 <= res.status_code < 500 and res.status_code != 429:
         return False                              # TotalPass lo rechazó (ya confirmado, vencido…): no reintentar
     except Exception as e:
@@ -69,7 +73,7 @@ async def confirmar_slot(slot_id: str, token: str, state: str, reason: str = "re
 VENTANA_CANCELACION_MIN = int(os.getenv("CANCELACION_MIN", "720"))   # 12 h: cancelar después = cancelación tardía (alerta)
 
 
-async def _cancelar_booking_totalpass(slot_id: str, body: dict, por_usuario: bool = False):
+async def _cancelar_booking_totalpass(slot_id: str, body: dict, por_usuario: bool = False, estado: str = ""):
   """El usuario canceló en TotalPass: liberar su lugar en Navy."""
   bk = supabase.table("totalpass_bookings")\
     .select("id, clase_id, cliente_id, reserva_id, estatus, email, occurrence_uuid, principal")\
@@ -96,23 +100,42 @@ async def _cancelar_booking_totalpass(slot_id: str, body: dict, por_usuario: boo
   if b.get("email"):
     supabase.table("totalpass_bookings").update({"estatus": "Cancelado"})\
       .eq("occurrence_uuid", b["occurrence_uuid"]).ilike("email", b["email"]).eq("principal", False).execute()
+  # Guardar qué mandó TotalPass (cancelled / expired / rejected…) para poder rastrear por qué se canceló
+  try:
+    supabase.table("totalpass_bookings").update({"error": f"TotalPass avisó: {estado or 'cancelación'}"})\
+      .eq("id", b["id"]).execute()
+  except Exception:
+    pass
+
+  cl = []
+  if b.get("clase_id"):
+    cl = supabase.table("clases").select("horario, estado").eq("id", b["clase_id"]).limit(1).execute().data or []
+  faltan = None
+  if cl and cl[0].get("horario"):
+    faltan = datetime.fromisoformat(cl[0]["horario"].replace("Z", "+00:00")) - datetime.now(timezone.utc)
+
+  # La clase ya empezó o ya pasó: TotalPass solo está cerrando el lugar ("expired" etc.).
+  # No se toca la reserva: así no se borra un "Asistió" ni se libera un lugar que ya no sirve.
+  if faltan is not None and faltan <= timedelta(0):
+    print(f"TotalPass {estado} del slot {slot_id} después de iniciar la clase — la reserva no se toca")
+    return {"received": True, "cancelado": False, "clase_ya_empezo": True}
 
   # Cancelación tardía (menos de 12 h): el lugar se libera igual y la lista de espera corre igual, pero la reserva
   # queda marcada como consumida y el CRM la muestra como No Show. Solo si canceló el usuario y la clase sigue activa.
   cambios = {"estatus": "Cancelada"}
-  if por_usuario and b.get("clase_id"):
-    cl = supabase.table("clases").select("horario, estado").eq("id", b["clase_id"]).limit(1).execute().data or []
-    if cl and (cl[0].get("estado") or "Activa") == "Activa" and cl[0].get("horario"):
-      faltan = datetime.fromisoformat(cl[0]["horario"].replace("Z", "+00:00")) - datetime.now(timezone.utc)
-      if timedelta(0) < faltan < timedelta(minutes=VENTANA_CANCELACION_MIN):
-        cambios["clase_consumida"] = True
+  if por_usuario and cl and (cl[0].get("estado") or "Activa") == "Activa" and faltan is not None:
+    if timedelta(0) < faltan < timedelta(minutes=VENTANA_CANCELACION_MIN):
+      cambios["clase_consumida"] = True
 
+  # Nunca pisar una reserva que ya tiene asistencia o falta registrada
+  NO_TOCAR = ["Asistió", "No Show"]
   if b.get("reserva_id"):
-    supabase.table("reservas").update(cambios).eq("id", b["reserva_id"]).execute()
+    supabase.table("reservas").update(cambios).eq("id", b["reserva_id"])\
+      .not_.in_("estatus", NO_TOCAR).execute()
   else:
     # Bookings viejos sin reserva_id: la reserva TotalPass activa de ese cliente en esa clase
     q = supabase.table("reservas").select("id").eq("clase_id", b["clase_id"])\
-      .eq("origen", "TotalPass").neq("estatus", "Cancelada")
+      .eq("origen", "TotalPass").neq("estatus", "Cancelada").not_.in_("estatus", NO_TOCAR)
     q = q.eq("cliente_id", b["cliente_id"]) if b.get("cliente_id") else q.is_("cliente_id", "null")
     r = q.limit(1).execute()
     if r.data:
@@ -124,6 +147,49 @@ async def _cancelar_booking_totalpass(slot_id: str, body: dict, por_usuario: boo
 
   print(f"🔓 TotalPass cancelado: slot {slot_id} → lugar liberado")
   return {"received": True, "cancelado": True}
+
+
+def _buscar_clase_por_hora(slot: dict, event: dict, place: dict) -> dict | None:
+  """Plan B cuando el occurrence_uuid no coincide con ninguna clase del CRM.
+  slot.date viene en hora de CDMX aunque diga 'Z' (ej. 09:10Z = clase de las 9:10), así que se suman 6 h.
+  Solo se usa si hay UNA clase activa con esa hora y ese nombre (o una sola en la sucursal del aviso)."""
+  try:
+    fecha  = slot.get("date")
+    titulo = (event.get("title") or "").strip()
+    if not fecha or not titulo:
+      return None
+    local  = datetime.fromisoformat(fecha.replace("Z", "+00:00")).replace(tzinfo=None)
+    utc    = (local + timedelta(hours=6)).replace(tzinfo=timezone.utc)
+    cand = supabase.table("clases")\
+      .select("id, capacidad_max, sucursal_id, totalpass_occurrence_uuid, sucursales(nombre)")\
+      .gte("horario", (utc - timedelta(minutes=1)).isoformat())\
+      .lte("horario", (utc + timedelta(minutes=1)).isoformat())\
+      .ilike("nombre_clase", titulo).neq("estado", "Cancelada").execute().data or []
+
+    # Varias sucursales con la misma clase a la misma hora: quedarse con la del lugar del aviso
+    if len(cand) > 1:
+      lugar = (place.get("name") or "").lower()
+      tipo  = "studio" if "studio" in lugar else ("gym" if "gym" in lugar else None)
+      def _coincide(c):
+        suc = ((c.get("sucursales") or {}).get("nombre") or "").lower()
+        base = suc.replace("studio", "").replace("gym", "").strip()
+        return bool(base) and base in lugar and (tipo is None or tipo in suc)
+      cand = [c for c in cand if _coincide(c)]
+
+    if len(cand) != 1:
+      print(f"Plan B TotalPass: {len(cand)} clases candidatas para '{titulo}' {fecha} — no se liga sola")
+      return None
+
+    c = cand[0]
+    # Si la clase no tenía ID de TotalPass, se le guarda este para que los siguientes avisos entren directo
+    if not c.get("totalpass_occurrence_uuid") and event.get("id"):
+      supabase.table("clases").update({"totalpass_occurrence_uuid": str(event["id"])}).eq("id", c["id"]).execute()
+    print(f"🔗 Reserva TotalPass ligada por hora+nombre: '{titulo}' {fecha} → clase {c['id']} "
+          f"(ID TotalPass del aviso {event.get('id')}, ID en CRM {c.get('totalpass_occurrence_uuid')})")
+    return {"id": c["id"], "capacidad_max": c.get("capacidad_max"), "sucursal_id": c.get("sucursal_id")}
+  except Exception as e:
+    print("Plan B TotalPass falló:", e)
+    return None
 
 
 @router.post("/booking/webhook")
@@ -148,14 +214,18 @@ async def totalpass_booking_webhook(request: Request):
     # ── Cancelación, expiración o rechazo: el lugar se libera ──
     # (antes solo se reconocía "cancel"; las "expired"/"rejected" se quedaban ocupando lugar)
     if any(x in estado for x in ("cancel", "expired", "reject", "denied", "refused")):
-      return await _cancelar_booking_totalpass(slot_id, body, por_usuario=("cancel" in estado))
+      return await _cancelar_booking_totalpass(slot_id, body, por_usuario=("cancel" in estado), estado=estado)
 
     clase_res = supabase.table("clases").select("id, capacidad_max, sucursal_id")\
       .eq("totalpass_occurrence_uuid", str(occurrence_uuid)).limit(1).execute()
     clase = clase_res.data[0] if clase_res.data else None
 
+    # No está ligada por ID: buscarla por hora + nombre (TotalPass manda ambos en el aviso)
     if not clase:
-      print(f"Clase no encontrada para occurrence_uuid: {occurrence_uuid}")
+      clase = _buscar_clase_por_hora(slot, event, body.get("place") or {})
+
+    if not clase:
+      print(f"⚠️ Clase no encontrada para occurrence_uuid: {occurrence_uuid} ({email})")
       # Se guarda el aviso para que no se pierda sin dejar rastro (recepción lo ve en totalpass_bookings).
       # No se reintenta: el reintento solo toma 'Procesando'/'Pendiente' y esta fila no tiene clase.
       try:
@@ -171,6 +241,25 @@ async def totalpass_booking_webhook(request: Request):
         }).execute()
       except Exception as e:
         print(f"No se pudo guardar el aviso sin clase {slot_id}: {e}")
+      # Y se avisa a recepción con el nombre de la persona para que la agregue a mano
+      try:
+        ya = supabase.table("alertas").select("id").eq("tipo", "totalpass_sin_clase")\
+          .eq("metadata->>occurrence_uuid", str(occurrence_uuid)).eq("metadata->>email", email or "")\
+          .limit(1).execute().data
+        if not ya:
+          supabase.table("alertas").insert({
+            "tipo":        "totalpass_sin_clase",
+            "categoria":   "plataformas",
+            "titulo":      f"Reserva de TotalPass que no se pudo acomodar — {nombre or email or 'Usuario'}",
+            "descripcion": (f"{nombre or 'Una persona'} ({email or 'sin correo'}) reservó en TotalPass "
+                            f"'{event.get('title') or 'una clase'}' ({slot.get('date') or 'sin hora'}), pero no está "
+                            f"ligada a ninguna clase del CRM. Búscala por su nombre y agrégala a la clase a mano "
+                            f"(no uses los clientes genéricos 'Totalpass …')."),
+            "metadata":    {"canal": "TotalPass", "slot_id": slot_id, "email": email or "",
+                            "nombre": nombre, "occurrence_uuid": str(occurrence_uuid), "event": event},
+          }).execute()
+      except Exception as e:
+        print("Error creando alerta de reserva TotalPass sin clase:", e)
       return { "received": True, "error": "Clase no encontrada" }
 
     # Apartar el slot: si el mismo aviso llega dos veces al mismo tiempo, el segundo choca
