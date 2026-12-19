@@ -47,6 +47,34 @@ def _guardar_items(pid: str, items: list[dict]):
     supabase.table("promocion_items").insert(filas[i:i + 200]).execute()
 
 
+def _cobertura(items: list[dict], precios: list[dict], prod_suc: dict) -> set | None:
+  """Sucursales donde la promoción tiene al menos un artículo que se vende ahí.
+  None = en todas (tiene algún producto de The Galley que no es de una sucursal en particular)."""
+  cubre: set = set()
+  paq = {i["id"] for i in items if i["tipo"] == "paquete"}
+  for x in precios:
+    if x["paquete_id"] in paq and x.get("precio_app"):
+      cubre.add(x["sucursal_id"])
+  for i in items:
+    if i["tipo"] == "producto":
+      suc = prod_suc.get(i["id"], None)
+      if not suc:
+        return None
+      cubre.add(suc)
+  return cubre
+
+
+def _precios_activos() -> list[dict]:
+  return _todo(lambda: supabase.table("paquete_precios").select("paquete_id, sucursal_id, precio_app").eq("activo", True))
+
+
+def _productos_sucursal() -> dict:
+  try:
+    return {x["id"]: x.get("sucursal_id") for x in _todo(lambda: supabase.table("productos").select("id, sucursal_id"))}
+  except Exception:
+    return {}                                     # sin columna sucursal_id: los productos cuentan para todas
+
+
 # ── Dirección ─────────────────────────────────────────────────────────────────
 @router.get("")
 def lista(request: Request):
@@ -54,7 +82,10 @@ def lista(request: Request):
   f_promos = _pool.submit(lambda: supabase.table("promociones").select("*").order("created_at", desc=True).execute().data or [])
   f_items = _pool.submit(_todo, lambda: supabase.table("promocion_items").select("promocion_id, item_tipo, item_id"))
   f_usos = _pool.submit(_todo, lambda: supabase.table("promocion_usos").select("promocion_id, precio_original, precio_final").eq("estatus", "aplicado"))
+  f_pre = _pool.submit(_precios_activos)
+  f_prod = _pool.submit(_productos_sucursal)
   promos, items, usos = f_promos.result(), f_items.result(), f_usos.result()
+  precios, prod_suc = f_pre.result(), f_prod.result()
 
   por_promo: dict[str, list] = {}
   for i in items:
@@ -76,6 +107,9 @@ def lista(request: Request):
     p["estado"] = ("Apagada" if not p["activa"] else "Programada" if p.get("inicia") and p["inicia"] > ahora
                    else "Terminada" if p.get("termina") and p["termina"] < ahora
                    else "Agotada" if p.get("usos_maximos") and p["usos"] >= p["usos_maximos"] else "Activa")
+    # Sucursales marcadas donde la promo NO se va a ver (no tiene ningún artículo que se venda ahí)
+    cubre = _cobertura(p["items"], precios, prod_suc)
+    p["sin_articulos"] = [] if cubre is None else [x for x in (p.get("sucursales") or []) if x not in cubre]
   return {"promociones": promos}
 
 
@@ -91,7 +125,7 @@ def catalogo(request: Request):
       return []
 
   f_paq = _pool.submit(_todo, lambda: supabase.table("paquetes").select("id, nombre, precio, es_recurrente, vigencia_dias, clases_incluidas, estatus"))
-  f_pre = _pool.submit(_todo, lambda: supabase.table("paquete_precios").select("paquete_id, sucursal_id, precio_app"))
+  f_pre = _pool.submit(_precios_activos)    # solo precios activos: los mismos que usa la app al cobrar
   f_prod = _pool.submit(_productos)
   f_suc = _pool.submit(lambda: supabase.table("sucursales").select("id, nombre").order("nombre").execute().data or [])
   paquetes, precios, productos, sucursales = f_paq.result(), f_pre.result(), f_prod.result(), f_suc.result()
@@ -149,14 +183,27 @@ async def notificar(pid: str, request: Request):
   titulo, texto = (b.get("titulo") or "").strip(), (b.get("texto") or "").strip()
   if not titulo or not texto:
     raise HTTPException(400, "Escribe el título y el texto de la notificación")
-  q = supabase.table("clientes").select("id, es_staff").not_.is_("supabase_user_id", "null")
-  if p.get("sucursales"):
-    q = q.in_("sucursal_id", p["sucursales"])
-  clientes = q.execute().data or []
+  # Solo a clientes de las sucursales donde la promo SÍ se ve (antes también les llegaba a sucursales
+  # marcadas pero sin paquetes en la promo: recibían el aviso y en la app no había descuento)
+  items = [{"tipo": i["item_tipo"], "id": i["item_id"]} for i in
+           (supabase.table("promocion_items").select("item_tipo, item_id").eq("promocion_id", pid).execute().data or [])]
+  cubre = _cobertura(items, _precios_activos(), _productos_sucursal())
+  if cubre is None:
+    sucs = p.get("sucursales") or None
+  else:
+    sucs = [x for x in cubre if not p.get("sucursales") or x in p["sucursales"]]
+    if not sucs:
+      raise HTTPException(400, "Esta promoción no se ve en ninguna sucursal: sus paquetes no se venden en las sucursales marcadas")
+
+  def _consulta():
+    q = supabase.table("clientes").select("id, es_staff").not_.is_("supabase_user_id", "null")
+    return q.in_("sucursal_id", sucs) if sucs else q
+  clientes = _todo(_consulta)                     # antes solo llegaba a los primeros 1,000
   if p["audiencia"] == "staff":
     clientes = [c for c in clientes if c.get("es_staff")]
   elif p["audiencia"] == "nuevos":
-    pagaron = {x["cliente_id"] for x in (supabase.table("pagos").select("cliente_id").eq("estatus", "Completado").gt("monto", 0).execute().data or [])}
+    pagaron = {x["cliente_id"] for x in _todo(lambda: supabase.table("pagos").select("cliente_id")
+                                                 .eq("estatus", "Completado").gt("monto", 0))}
     clientes = [c for c in clientes if c["id"] not in pagaron]
   from services.stripe_activacion import push_cliente
   enviados = 0
