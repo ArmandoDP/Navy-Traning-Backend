@@ -27,6 +27,7 @@ import re
 import time
 import httpx
 from collections import defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
 from pydantic import BaseModel
@@ -156,23 +157,47 @@ def _num(x) -> int:
   return int(d) if d else 0
 
 
-def _mapa(clase: dict) -> tuple[list[dict], list[dict], set]:
-  """(layout, room_spots, ids ocupados) del salón de la clase. Sin salón: listas vacías."""
-  if not clase.get("room_id"):
-    return [], [], set()
+_pool = ThreadPoolExecutor(max_workers=6)
+_salones: dict[str, tuple[float, list, list]] = {}    # room_id → (cuándo, layout, room_spots): el plano casi nunca cambia
+SALON_SEG = 600
+
+
+def _salon(room_id: str) -> tuple[list, list]:
+  guardado = _salones.get(room_id)
+  if guardado and time.time() - guardado[0] < SALON_SEG:
+    return guardado[1], guardado[2]
   room = supabase.table("rooms").select("layout, room_spots(id, numero, tipo, fila, columna, bloqueado)")\
-    .eq("id", clase["room_id"]).limit(1).execute().data
+    .eq("id", room_id).limit(1).execute().data
   layout = (room[0].get("layout") if room else None) or []
   spots = (room[0].get("room_spots") if room else None) or []
-  ocupados = {r["spot_id"] for r in (supabase.table("reservas").select("spot_id").eq("clase_id", clase["id"])
-                                     .not_.in_("estatus", ["Cancelada", "Cancelado"]).execute().data or []) if r.get("spot_id")}
-  # Lugares que el CRM guardó en la tabla spots (reservas viejas hechas desde recepción)
-  try:
-    numeros_crm = {str(x["numero"]) for x in supabase.table("spots").select("numero").eq("clase_id", clase["id"]).execute().data or []}
-  except Exception:
-    numeros_crm = set()
+  layout = layout if isinstance(layout, list) else []
+  _salones[room_id] = (time.time(), layout, spots)
+  return layout, spots
+
+
+def _mapa(clase: dict) -> tuple[list[dict], list[dict], set]:
+  """(layout, room_spots, ids ocupados) del salón de la clase. Sin salón: listas vacías.
+  El plano sale de memoria (10 min) y las reservas y los lugares del CRM se piden al mismo tiempo."""
+  if not clase.get("room_id"):
+    return [], [], set()
+
+  def reservas():
+    return supabase.table("reservas").select("spot_id").eq("clase_id", clase["id"])\
+      .not_.in_("estatus", ["Cancelada", "Cancelado"]).execute().data or []
+
+  def del_crm():
+    # Lugares que el CRM guardó en la tabla spots (reservas viejas hechas desde recepción)
+    try:
+      return supabase.table("spots").select("numero").eq("clase_id", clase["id"]).execute().data or []
+    except Exception:
+      return []
+
+  f_salon, f_res, f_crm = _pool.submit(_salon, clase["room_id"]), _pool.submit(reservas), _pool.submit(del_crm)
+  layout, spots = f_salon.result()
+  ocupados = {r["spot_id"] for r in f_res.result() if r.get("spot_id")}
+  numeros_crm = {str(x["numero"]) for x in f_crm.result()}
   ocupados |= {sp["id"] for sp in spots if str(sp.get("numero")) in numeros_crm}
-  return (layout if isinstance(layout, list) else []), spots, ocupados
+  return layout, spots, ocupados
 
 
 def _lugar(clase: dict, spot_id: str | None) -> tuple[str | None, str | None]:
