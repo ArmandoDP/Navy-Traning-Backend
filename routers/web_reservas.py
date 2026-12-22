@@ -2,6 +2,7 @@
 routers/web_reservas.py — Reservas desde la página web (navytrainingcenter.com).  Prefijo /web
 
   GET  /web/horario?sucursal=Lomas Studio&dias=7     clases con lugar (público, sin datos de clientes)
+  GET  /web/clase/{id}/lugares                      el mapa del salón y qué lugares están ocupados (para elegir lugar)
   POST /web/clase-muestra                           reserva la clase muestra de alguien que no es cliente
   POST /web/acceso/codigo     {email}               le manda a un cliente Navy su código para entrar (igual que la app)
   POST /web/acceso/verificar  {email, codigo}       revisa el código y regresa la sesión (token) para reservar
@@ -122,6 +123,7 @@ async def horario(sucursal: str, dias: int = 7):
 # ── Clase muestra ─────────────────────────────────────────────────────────────
 class MuestraIn(BaseModel):
   clase_id: str
+  spot_id: str | None = None
   nombre: str
   apellidos: str = ""
   email: str
@@ -149,24 +151,64 @@ def _muestra_anterior(cliente_ids: list[str]) -> dict | None:
   return None
 
 
-def _spot_libre(clase: dict) -> tuple[str | None, str | None]:
-  """Primer lugar libre del mapa (si la clase tiene mapa). Regresa (spot_id, numero)."""
+def _num(x) -> int:
+  d = re.sub(r"\D", "", str(x.get("numero") or ""))
+  return int(d) if d else 0
+
+
+def _mapa(clase: dict) -> tuple[list[dict], list[dict], set]:
+  """(layout, room_spots, ids ocupados) del salón de la clase. Sin salón: listas vacías."""
   if not clase.get("room_id"):
-    return None, None
-  spots = supabase.table("room_spots").select("id, numero, bloqueado").eq("room_id", clase["room_id"]).execute().data or []
-  usados = {r["spot_id"] for r in (supabase.table("reservas").select("spot_id").eq("clase_id", clase["id"])
-                                   .neq("estatus", "Cancelada").execute().data or []) if r.get("spot_id")}
+    return [], [], set()
+  room = supabase.table("rooms").select("layout, room_spots(id, numero, tipo, fila, columna, bloqueado)")\
+    .eq("id", clase["room_id"]).limit(1).execute().data
+  layout = (room[0].get("layout") if room else None) or []
+  spots = (room[0].get("room_spots") if room else None) or []
+  ocupados = {r["spot_id"] for r in (supabase.table("reservas").select("spot_id").eq("clase_id", clase["id"])
+                                     .not_.in_("estatus", ["Cancelada", "Cancelado"]).execute().data or []) if r.get("spot_id")}
+  # Lugares que el CRM guardó en la tabla spots (reservas viejas hechas desde recepción)
   try:
-    numeros_crm = {str(s["numero"]) for s in supabase.table("spots").select("numero").eq("clase_id", clase["id"]).execute().data or []}
+    numeros_crm = {str(x["numero"]) for x in supabase.table("spots").select("numero").eq("clase_id", clase["id"]).execute().data or []}
   except Exception:
     numeros_crm = set()
-  def num(x) -> int:
-    d = re.sub(r"\D", "", str(x.get("numero") or ""))
-    return int(d) if d else 0
-  for s in sorted(spots, key=num):
-    if not s.get("bloqueado") and s["id"] not in usados and str(s["numero"]) not in numeros_crm:
-      return s["id"], str(s["numero"])
-  raise HTTPException(status_code=409, detail="Esa clase se acaba de llenar. Elige otro horario.")
+  ocupados |= {sp["id"] for sp in spots if str(sp.get("numero")) in numeros_crm}
+  return (layout if isinstance(layout, list) else []), spots, ocupados
+
+
+def _lugar(clase: dict, spot_id: str | None) -> tuple[str | None, str | None]:
+  """El lugar de la reserva: el que eligió (si sigue libre) o, si no eligió, el primero libre.
+  Clases sin mapa: sin lugar. Regresa (spot_id, numero)."""
+  _, spots, ocupados = _mapa(clase)
+  if not spots:
+    return None, None
+  if spot_id:
+    sp = next((x for x in spots if x["id"] == spot_id), None)
+    if not sp or sp.get("bloqueado"):
+      _error(400, "spot_invalido", "Ese lugar no está disponible. Elige otro en el mapa.")
+    if spot_id in ocupados:
+      _error(409, "spot_ocupado", "Alguien acaba de ganar ese lugar. Elige otro en el mapa.")
+    return sp["id"], str(sp["numero"])
+  for sp in sorted(spots, key=_num):
+    if not sp.get("bloqueado") and sp["id"] not in ocupados:
+      return sp["id"], str(sp["numero"])
+  _error(409, "clase_llena", "Esa clase se acaba de llenar. Elige otro horario.")
+
+
+def _lugares(clase_id: str) -> dict:
+  c = supabase.table("clases").select("id, capacidad_max, estado, room_id").eq("id", clase_id).limit(1).execute().data
+  if not c or (c[0].get("estado") or "Activa") != "Activa":
+    _error(404, "no_disponible", "Esa clase ya no está disponible.")
+  layout, spots, ocupados = _mapa(c[0])
+  return {
+    "layout": [{"fila": x.get("fila"), "columna": x.get("columna"), "tipo": x.get("tipo")} for x in layout],
+    "spots": [{"id": x["id"], "numero": str(x.get("numero") or ""), "fila": x.get("fila"), "columna": x.get("columna"),
+               "libre": not x.get("bloqueado") and x["id"] not in ocupados} for x in spots],
+  }
+
+
+@router.get("/clase/{clase_id}/lugares")
+async def lugares(clase_id: str):
+  return await run_in_threadpool(_lugares, clase_id)
 
 
 def _reservar_muestra(b: MuestraIn) -> dict:
@@ -217,7 +259,7 @@ def _reservar_muestra(b: MuestraIn) -> dict:
   activas = supabase.table("reservas").select("id, lista_espera").eq("clase_id", clase["id"]).neq("estatus", "Cancelada").execute().data or []
   if (clase.get("capacidad_max") or 0) - len([r for r in activas if not r.get("lista_espera")]) < 1:
     raise HTTPException(status_code=409, detail="Esa clase ya está llena. Elige otro horario.")
-  spot_id, spot_num = _spot_libre(clase)
+  spot_id, spot_num = _lugar(clase, b.spot_id)
 
   # Cliente: el que ya existe (sin plan) o uno nuevo
   if por_email:
@@ -426,6 +468,7 @@ async def mi_cuenta(request: Request):
 
 class ReservarIn(BaseModel):
   clase_id: str
+  spot_id: str | None = None
 
 
 def _reservar(request: Request, b: ReservarIn) -> dict:
@@ -463,7 +506,7 @@ def _reservar(request: Request, b: ReservarIn) -> dict:
   # Lugar automático (el primero libre) y la reserva; si alguien gana el lugar en ese instante, se intenta con otro
   reserva = None
   for _ in range(3):
-    spot_id, spot_num = _spot_libre(clase)
+    spot_id, spot_num = _lugar(clase, b.spot_id)
     try:
       reserva = supabase.table("reservas").insert({
         "cliente_id": cli["id"], "clase_id": clase["id"], "room_id": clase.get("room_id"), "spot_id": spot_id,
@@ -473,6 +516,8 @@ def _reservar(request: Request, b: ReservarIn) -> dict:
     except Exception as e:
       msg = str(e)
       if "SPOT_OCUPADO" in msg:
+        if b.spot_id:
+          _error(409, "spot_ocupado", "Alguien acaba de ganar ese lugar. Elige otro en el mapa.")
         continue
       if "CLASE_LLENA" in msg:
         _error(409, "clase_llena", "Esa clase se acaba de llenar. Elige otro horario.")
