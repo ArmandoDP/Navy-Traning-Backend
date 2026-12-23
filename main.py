@@ -4,7 +4,7 @@ from dotenv import load_dotenv
 from routers import (
   crons, pagos, totalpass, totalpass_booking, totalpass_checkin, clientes, clases, wellhub,
   confirmar_reserva, sincronizacion, editar_clase, stripe_pagos, membresias, membresias_pausa, soporte, cobros, estado_clientes, metas, lista_espera, mis_pagos, clientes_admin, promociones,
-  checador,web_reservas,
+  checador,web_reservas, web_membresias
 )
 from routers.checador import generar_clases_impartidas, cerrar_salidas_olvidadas
 from routers.totalpass_booking import reintentar_totalpass_pendientes
@@ -76,6 +76,7 @@ app.include_router(clientes.router,          prefix="/clientes")
 app.include_router(clases.router,            prefix="/clases")
 app.include_router(reportes_router, prefix="/reportes")
 app.include_router(web_reservas.router, prefix="/web")
+app.include_router(web_membresias.router, prefix="/web-membresias")
 app.include_router(editar_clase.router,      prefix="/clases")             # /clases/actualizar
 app.include_router(wellhub.router,           prefix="/wellhub")
 app.include_router(sincronizacion.router,    prefix="/sync")               # /sync/cupos

@@ -1,6 +1,6 @@
 # services/stripe_service.py
 # Todo lo que habla con la API de Stripe.
-import os, hmac, hashlib, base64
+import os, hmac, hashlib, base64, contextvars
 import stripe
 from services.stripe_cuentas import (   # una cuenta de Stripe por sucursal (debe ir antes de usar stripe)
   PRINCIPAL, con_cuenta, cuenta_actual, cuenta_de_sucursal, cuenta_de_cliente,
@@ -15,6 +15,8 @@ stripe.api_key     = os.getenv("STRIPE_SECRET_KEY")
 stripe.api_version = "2024-06-20"   # fijo para que los campos no cambien con versiones nuevas
 
 FRONTEND_URL = os.getenv("FRONTEND_URL", "https://crm.navytrainingcenter.com")
+# Compras desde la página web: a qué página de la web regresa Stripe (lo pone routers/web_membresias.py)
+retorno_web: contextvars.ContextVar[str | None] = contextvars.ContextVar("retorno_web", default=None)
 
 
 # ─── En qué cuenta de Stripe corre cada operación ───────────────────────────
@@ -49,6 +51,9 @@ def _meta(d: dict) -> dict:
 
 
 def _urls(origen: str) -> tuple[str, str]:
+  web = retorno_web.get()
+  if web:
+    return (f"{web}?pago=ok&session_id={{CHECKOUT_SESSION_ID}}", f"{web}?pago=cancelado")
   return (
     f"{FRONTEND_URL}/pago/completado?session_id={{CHECKOUT_SESSION_ID}}&canal={origen}",
     f"{FRONTEND_URL}/pago/cancelado?canal={origen}",

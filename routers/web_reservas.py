@@ -4,8 +4,8 @@ routers/web_reservas.py — Reservas desde la página web (navytrainingcenter.co
   GET  /web/horario?sucursal=Lomas Studio&dias=7     clases con lugar (público, sin datos de clientes)
   GET  /web/clase/{id}/lugares                      el mapa del salón y qué lugares están ocupados (para elegir lugar)
   POST /web/clase-muestra                           reserva la clase muestra de alguien que no es cliente
-  POST /web/acceso/codigo     {email}               le manda a un cliente Navy su código para entrar (igual que la app)
-  POST /web/acceso/verificar  {email, codigo}       revisa el código y regresa la sesión (token) para reservar
+  POST /web/acceso/codigo     {email, nuevo?}       le manda su código para entrar (igual que la app); nuevo=true: cuenta nueva (Membresías)
+  POST /web/acceso/verificar  {email, codigo, registro?}  revisa el código y regresa la sesión (token); con registro crea su cuenta
   GET  /web/mi-cuenta                               (con sesión) nombre, plan y clases que ya tiene reservadas
   POST /web/reservar                                (con sesión) reserva de un cliente Navy con su plan
 
@@ -346,11 +346,19 @@ AUTH_KEY = os.getenv("SUPABASE_ANON_KEY") or os.getenv("SUPABASE_SERVICE_ROLE_KE
 
 class CodigoIn(BaseModel):
   email: str
+  nuevo: bool = False          # Membresías: alguien sin cuenta que va a comprar (su cuenta se crea al verificar el código)
+
+
+class Registro(BaseModel):
+  nombre: str
+  apellidos: str
+  telefono: str
 
 
 class VerificarIn(BaseModel):
   email: str
   codigo: str
+  registro: Registro | None = None
 
 
 @router.post("/acceso/codigo")
@@ -360,7 +368,7 @@ async def acceso_codigo(body: CodigoIn, request: Request):
   if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email):
     _error(400, "correo", "Revisa tu correo.")
   existe = await run_in_threadpool(lambda: supabase.table("clientes").select("id").ilike("email", email).limit(1).execute().data)
-  if not existe:
+  if not existe and not body.nuevo:
     _error(404, "sin_cuenta", "No encontramos una cuenta Navy con ese correo. Si es tu primera vez, reserva tu clase muestra gratis.")
   async with httpx.AsyncClient(timeout=15.0) as c:
     r = await c.post(f"{AUTH_URL}/otp", headers={"apikey": AUTH_KEY}, json={"email": email, "create_user": True})
@@ -382,7 +390,24 @@ async def acceso_verificar(body: VerificarIn, request: Request):
   if r.status_code >= 300:
     _error(400, "codigo", "El código no es correcto o ya expiró. Revisa tu correo o pide uno nuevo.")
   d = r.json()
+  if body.registro:
+    await run_in_threadpool(_crear_cuenta, email, body.registro, (d.get("user") or {}).get("id"))
   return {"token": d.get("access_token"), "expira_en": d.get("expires_in"), "email": email}
+
+
+def _crear_cuenta(email: str, reg: Registro, uid: str | None):
+  """Cuenta nueva desde Membresías: el mismo correo con el que entra a la app (no hay contraseñas).
+  La sucursal se pone al comprar (stripe_service la toma de la compra si el cliente no tiene)."""
+  if supabase.table("clientes").select("id").ilike("email", email).limit(1).execute().data:
+    return                                              # ya existía (p. ej. lo dieron de alta en recepción mientras tanto)
+  nombre = re.sub(r"\s+", " ", f"{reg.nombre} {reg.apellidos}").strip()[:120]
+  cel = _cel(reg.telefono)
+  if not nombre or len(cel) != 10:
+    _error(400, "datos", "Revisa tu nombre y tu celular (10 dígitos).")
+  supabase.table("clientes").insert({
+    "nombre_completo": nombre, "email": email, "telefono": cel, "origen": ORIGEN,
+    "supabase_user_id": uid, "acepto_terminos": True, "acepto_privacidad": True,
+  }).execute()
 
 
 # ── Clientes Navy (con sesión) ────────────────────────────────────────────────
@@ -445,7 +470,7 @@ def _plan_para(cliente_id: str, clase: dict) -> dict:
   if not memb and not fila:
     _error(403, "sin_plan", "No tienes un plan activo. Compra tu membresía o, si es tu primera vez, toma tu clase muestra gratis.")
   if memb and _estatus(memb).startswith("pausad"):
-    _error(403, "membresia_pausada", "Tu membresía está en pausa. Reanúdala desde la app o en recepción para reservar.")
+    _error(403, "membresia_pausada", "Tu membresía está en pausa, así que por ahora no puedes reservar. Reanúdala desde la app o en recepción y vuelve a intentarlo.")
   if (not memb or not _vigente(memb)) and not fila:
     _error(403, "plan_vencido", "Tu plan ya venció. Renuévalo desde la app o en recepción para reservar.")
 
@@ -509,6 +534,15 @@ def _reservar(request: Request, b: ReservarIn) -> dict:
 
   if supabase.table("reservas").select("id").eq("cliente_id", cli["id"]).eq("clase_id", clase["id"]).neq("estatus", "Cancelada").limit(1).execute().data:
     _error(409, "ya_reservada", "Ya tienes reservada esta clase. Te mandamos tu confirmación por correo.")
+
+  # No-show pendiente: igual que en la app, primero se paga (el popup ofrece pagarlo ahí mismo)
+  pen = supabase.table("penalizaciones_noshow").select("id, monto").eq("cliente_id", cli["id"]).eq("estatus", "Pendiente")\
+    .limit(1).execute().data
+  if pen:
+    raise HTTPException(status_code=402, detail={
+      "codigo": "penalizacion_pendiente", "penalizacion_id": pen[0]["id"], "monto": float(pen[0]["monto"] or 0),
+      "mensaje": f"Tienes una penalización por no asistir a una clase de ${float(pen[0]['monto'] or 0):,.0f}. Págala para volver a reservar.",
+    })
 
   memb = _plan_para(cli["id"], clase)
 
