@@ -64,6 +64,7 @@ app.add_middleware(
     "https://navytrainingcenter.com",
     "https://www.navytrainingcenter.com",
   ],
+  allow_origin_regex=r"https://navy-training-web(-[a-z0-9-]+)?\.vercel\.app",
   allow_methods=["*"],
   allow_headers=["*"],
 )
@@ -79,7 +80,7 @@ app.include_router(clientes.router,          prefix="/clientes")
 app.include_router(clases.router,            prefix="/clases")
 app.include_router(reportes_router, prefix="/reportes")
 app.include_router(web_reservas.router, prefix="/web")
-app.include_router(web_membresias.router, prefix="/web-membresias")
+app.include_router(web_membresias.router, prefix="/web")
 app.include_router(editar_clase.router,      prefix="/clases")             # /clases/actualizar
 app.include_router(wellhub.router,           prefix="/wellhub")
 app.include_router(sincronizacion.router,    prefix="/sync")               # /sync/cupos
