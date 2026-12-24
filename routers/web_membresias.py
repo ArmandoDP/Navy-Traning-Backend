@@ -17,9 +17,10 @@ Registrar en main.py (junto a web_reservas):
   app.include_router(web_membresias.router, prefix="/web")
 Variable de entorno en Railway: WEB_URL=https://navytrainingcenter.com (o la de Vercel mientras se prueba)
 """
-import os
+import os, time, threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Request, Response
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 from services.supabase import supabase
@@ -72,15 +73,19 @@ def _promo(cliente_id: str | None, paq: dict, suc_id: str, monto: float) -> dict
 COLS_PAQ = "id, nombre, precio, vigencia_dias, duracion, clases_incluidas, es_recurrente, estatus, visible_en_app, bio, codigo_interno, sucursal_id"
 
 
+_pool = ThreadPoolExecutor(max_workers=8)
+
+
 def _paquetes(sucursal: str) -> dict:
   suc = _sucursal(sucursal)
-  # Precio por sucursal (paquete_precios), igual que stripe_service.precio_paquete
-  precios = supabase.table("paquete_precios").select("paquete_id, precio_app").eq("sucursal_id", suc["id"]).eq("activo", True).execute().data or []
-  precio_de = {p["paquete_id"]: float(p["precio_app"]) for p in precios if p.get("precio_app")}
+  # Precio por sucursal (paquete_precios, igual que stripe_service.precio_paquete) y los paquetes propios de la sucursal: en paralelo
+  f_precios = _pool.submit(lambda: supabase.table("paquete_precios").select("paquete_id, precio_app")
+                           .eq("sucursal_id", suc["id"]).eq("activo", True).execute().data or [])
+  f_propios = _pool.submit(lambda: supabase.table("paquetes").select(COLS_PAQ).eq("sucursal_id", suc["id"]).execute().data or [])
+  precio_de = {p["paquete_id"]: float(p["precio_app"]) for p in f_precios.result() if p.get("precio_app")}
   ids = list(precio_de)
   paqs = supabase.table("paquetes").select(COLS_PAQ).in_("id", ids).execute().data or [] if ids else []
-  # + los paquetes propios de la sucursal que traen su precio en el paquete
-  propios = supabase.table("paquetes").select(COLS_PAQ).eq("sucursal_id", suc["id"]).execute().data or []
+  propios = f_propios.result()
   vistos = {p["id"] for p in paqs}
   paqs += [p for p in propios if p["id"] not in vistos and float(p.get("precio") or 0) > 0]
   paqs = [p for p in paqs if (p.get("estatus") or "Activo") == "Activo" and p.get("visible_en_app") is not False]
@@ -96,30 +101,50 @@ def _paquetes(sucursal: str) -> dict:
         if r["nombre"].strip() not in lista:
           lista.append(r["nombre"].strip())
 
+  # Promociones de todos los planes a la vez (antes era una tras otra y era lo que más tardaba)
+  montos = {p["id"]: precio_de.get(p["id"]) or float(p.get("precio") or 0) for p in paqs}
+  paqs = [p for p in paqs if montos[p["id"]] > 0]
+  promo_de = dict(zip([p["id"] for p in paqs], _pool.map(lambda p: _promo(None, p, suc["id"], montos[p["id"]]), paqs)))
+
   out = []
   for p in paqs:
-    monto = precio_de.get(p["id"]) or float(p.get("precio") or 0)
-    if monto <= 0:
-      continue
+    monto = montos[p["id"]]
     out.append({
       "id": p["id"], "nombre": (p.get("nombre") or "").strip(), "precio": monto,
       "es_recurrente": bool(p.get("es_recurrente")), "vigencia_dias": p.get("vigencia_dias") or p.get("duracion") or 30,
       "clases_incluidas": p.get("clases_incluidas"), "bio": p.get("bio"), "rooms": rooms.get(p["id"], []),
       "msi": "MSI" in (p.get("codigo_interno") or "").upper(), "recomendado": "flex" in (p.get("nombre") or "").lower(),
-      "promo": _promo(None, p, suc["id"], monto),
+      "promo": promo_de.get(p["id"]),
     })
   return {"sucursal": suc["nombre"], "paquetes": out}
 
 
+# Respuesta guardada por sucursal: se contesta al instante y, si ya tiene más de 2 min, se refresca por detrás
+# (el siguiente que entre ya ve los precios nuevos). Un cambio de precio en el CRM se ve en la web en ~2 min.
 _cache: dict[str, tuple[float, dict]] = {}
+_refrescando: set[str] = set()
+FRESCO, MAXIMO = 120, 1800
+
+
+def _refrescar(k: str, sucursal: str):
+  try:
+    _cache[k] = (time.time(), _paquetes(sucursal))
+  except Exception as e:
+    print("paquetes web:", repr(e))
+  finally:
+    _refrescando.discard(k)
 
 
 @router.get("/paquetes")
-async def paquetes(sucursal: str):
-  import time
+async def paquetes(sucursal: str, response: Response):
+  response.headers["Cache-Control"] = "public, max-age=60"
   k = sucursal.strip().lower()
-  if k in _cache and time.time() - _cache[k][0] < 120:        # 2 min: los precios casi no cambian
-    return _cache[k][1]
+  guardado = _cache.get(k)
+  if guardado and time.time() - guardado[0] < MAXIMO:
+    if time.time() - guardado[0] > FRESCO and k not in _refrescando:
+      _refrescando.add(k)
+      threading.Thread(target=_refrescar, args=(k, sucursal), daemon=True).start()
+    return guardado[1]
   d = await run_in_threadpool(_paquetes, sucursal)
   _cache[k] = (time.time(), d)
   return d
