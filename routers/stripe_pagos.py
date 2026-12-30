@@ -483,6 +483,14 @@ async def _procesar(event):
         await _suscripcion_creada(s, meta)
       return
 
+    if meta.get("tipo") == "galley":           # pedido de The Galley desde la app
+      from routers.galley_app import confirmar_pago_checkout, cancelar_pedido_expirado
+      if tipo == "checkout.session.expired":
+        cancelar_pedido_expirado(s)
+      elif s.payment_status == "paid":
+        await confirmar_pago_checkout(s)
+      return
+
     if tipo == "checkout.session.expired":
       marcar_pago_fallido(s.id, "Expirado")
       return

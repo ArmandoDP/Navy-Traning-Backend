@@ -18,6 +18,7 @@ from services.pausas import reanudar_pausas_vencidas
 from services.planes import avanzar_planes
 from routers.reportes import router as reportes_router
 from routers import auth_publico, plataformas
+from routers import galley_app
 from services.aviso_migracion import avisar_vencimientos_migracion
 from services.push import (
   check_recordatorios_clase,
@@ -81,6 +82,7 @@ app.include_router(clases.router,            prefix="/clases")
 app.include_router(reportes_router, prefix="/reportes")
 app.include_router(web_reservas.router, prefix="/web")
 app.include_router(web_membresias.router, prefix="/web")
+app.include_router(galley_app.router, prefix="/galley")
 app.include_router(editar_clase.router,      prefix="/clases")             # /clases/actualizar
 app.include_router(wellhub.router,           prefix="/wellhub")
 app.include_router(sincronizacion.router,    prefix="/sync")               # /sync/cupos
