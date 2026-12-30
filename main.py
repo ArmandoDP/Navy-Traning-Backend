@@ -30,6 +30,7 @@ from services.estado_clientes import sincronizar_todos as sincronizar_estado_cli
 from services.metas import evaluar_todas as evaluar_metas, recordatorio_noche as recordatorio_metas
 from services.lista_espera import procesar_eventos as avisos_lista_espera, cerrar_listas as cerrar_listas_espera
 from services.tarjetas import recordatorio_tarjeta
+from services.bajas import revisar_bajas
 from services.membresias_pendientes import (
   sincronizar_stripe_membresias,
   activar_membresias_por_tiempo,
@@ -116,6 +117,7 @@ async def startup():
   scheduler.add_job(check_no_shows,                'cron', minute=30)
   scheduler.add_job(check_clases_en_curso,         'cron', minute='*/15')
   scheduler.add_job(sincronizar_stripe_membresias, 'interval', minutes=10)
+  scheduler.add_job(revisar_bajas,                 'interval', minutes=5)        # cuentas borradas: que Stripe deje de cobrarles
   # (apagado) activar_membresias_por_tiempo: ya ningún plan se activa solo; corre desde la primera reserva
   scheduler.add_job(avanzar_planes,                'cron', minute='2,12,22,32,42,52')  # cada 10 min: cierra planes terminados y entra el siguiente de la fila
   scheduler.add_job(avisar_vencimientos_migracion, 'cron', hour=16, minute=0)    # 10:00 CDMX: "tu paquete de EasyFit termina"
