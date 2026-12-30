@@ -74,7 +74,9 @@ async def editar_fechas(request: Request):
     upd["fecha_compra"] = hoy.isoformat()   # sin esto no le llegan recordatorios ni se activa sola
   if not pendiente and m.get("activacion_pendiente"):
     upd["activada_at"] = datetime.now(timezone.utc).isoformat()
-  if m.get("stripe_subscription_id") and delta != 0:
+  # Stripe se entera si la fecha de fin cambia o se define por primera vez (un plan en espera no la tiene),
+  # o si un plan en espera se pone a correr a mano
+  if m.get("stripe_subscription_id") and (nuevo_fin != fin_anterior or (m.get("activacion_pendiente") and not pendiente)):
     upd["stripe_sincronizada"] = False   # el cron mueve el siguiente cobro de Stripe
   supabase.table("membresias").update(upd).eq("id", m["id"]).execute()
 
