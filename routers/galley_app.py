@@ -326,11 +326,23 @@ def _menu_precio(sucursal_id: str, producto_id: str) -> float | None:
 
 # ─── Estado del pedido (la app lo consulta) ──────────────────────────────────
 _SELECT = "id, folio, total, estatus, estado_preparacion, created_at, pagado_at, preparando_at, listo_at, entregado_at, " \
-          "cliente_id, sucursal_id, stripe_checkout_session_id, stripe_cuenta, sucursales(nombre), " \
-          "venta_items(cantidad, precio_unitario, subtotal, productos(nombre))"
+          "cliente_id, sucursal_id, stripe_checkout_session_id, stripe_payment_intent_id, stripe_cuenta, sucursales(nombre), " \
+          "venta_items(cantidad, precio_unitario, subtotal, productos(nombre, imagen_url, categoria))"
 
 
-def _forma(v: dict) -> dict:
+def _metodos(ventas: list[dict]) -> dict:
+  """Con qué pagó cada pedido ("Visa •••• 9730"), sacado de su pago registrado."""
+  pis = [v["stripe_payment_intent_id"] for v in ventas if v.get("stripe_payment_intent_id")]
+  if not pis:
+    return {}
+  try:
+    filas = supabase.table("pagos").select("stripe_payment_intent_id, metodo_pago").in_("stripe_payment_intent_id", pis).execute().data or []
+    return {f["stripe_payment_intent_id"]: f.get("metodo_pago") for f in filas}
+  except Exception:
+    return {}
+
+
+def _forma(v: dict, metodos: dict | None = None) -> dict:
   return {
     "venta_id": v["id"], "folio": v.get("folio"), "total": float(v.get("total") or 0),
     "pagado": bool(v.get("pagado_at")), "cancelado": v.get("estatus") == "Cancelada" and not v.get("pagado_at"),
@@ -338,8 +350,11 @@ def _forma(v: dict) -> dict:
     "sucursal_id": v.get("sucursal_id"), "sucursal": (v.get("sucursales") or {}).get("nombre"),
     "fecha": v.get("pagado_at") or v.get("created_at"),
     "fechas": {k: v.get(k) for k in ("pagado_at", "preparando_at", "listo_at", "entregado_at")},
+    "metodo": (metodos or {}).get(v.get("stripe_payment_intent_id")),
     "items": [{"nombre": (i.get("productos") or {}).get("nombre", "Producto"), "cantidad": i["cantidad"],
-               "precio": float(i.get("precio_unitario") or 0), "subtotal": float(i.get("subtotal") or 0)}
+               "precio": float(i.get("precio_unitario") or 0), "subtotal": float(i.get("subtotal") or 0),
+               "imagen_url": (i.get("productos") or {}).get("imagen_url"),
+               "categoria": (i.get("productos") or {}).get("categoria")}
               for i in (v.get("venta_items") or [])],
   }
 
@@ -365,7 +380,7 @@ async def estado_pedido(venta_id: str, request: Request):
           cancelar_pedido_expirado(s)
     except Exception as e:
       print("galley estado checkout:", e)
-  return {**_forma(v), "checkout": checkout}
+  return {**_forma(v, _metodos([v])), "checkout": checkout}
 
 
 @router.get("/mis-pedidos/{cliente_id}")
@@ -373,7 +388,8 @@ def mis_pedidos(cliente_id: str, request: Request):
   autorizar_cliente(request, cliente_id)
   filas = supabase.table("ventas").select(_SELECT).eq("cliente_id", cliente_id).eq("origen", "app")\
     .not_.is_("pagado_at", "null").order("pagado_at", desc=True).limit(40).execute().data or []
-  pedidos = [_forma(v) for v in filas]
+  metodos = _metodos(filas)
+  pedidos = [_forma(v, metodos) for v in filas]
   return {"en_curso":   [p for p in pedidos if p["estado"] != "Entregado"],
           "anteriores": [p for p in pedidos if p["estado"] == "Entregado"]}
 
