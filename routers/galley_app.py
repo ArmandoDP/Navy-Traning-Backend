@@ -41,7 +41,7 @@ def _menu_base(sucursal_id: str) -> list[dict]:
   if hit and time.time() - hit[0] < TTL_MENU:
     return hit[1]
   prods = supabase.table("productos")\
-    .select("id, nombre, categoria, tipo, descripcion, producto_precios(precio_venta, sucursal_id, activo)")\
+    .select("id, nombre, categoria, tipo, descripcion, imagen_url, producto_precios(precio_venta, sucursal_id, activo)")\
     .eq("activo", True).order("categoria").order("nombre").execute().data or []
   inv = supabase.table("inventario_productos").select("producto_id, stock_actual")\
     .eq("sucursal_id", sucursal_id).execute().data or []
@@ -56,7 +56,7 @@ def _menu_base(sucursal_id: str) -> list[dict]:
       continue   # no se vende en esta sucursal
     agotado = p.get("tipo") == "simple" and p["id"] in stock and stock[p["id"]] <= 0
     out.append({"id": p["id"], "nombre": p["nombre"], "categoria": p.get("categoria") or "Otros",
-                "tipo": p.get("tipo"), "descripcion": p.get("descripcion"), "precio": precio,
+                "tipo": p.get("tipo"), "descripcion": p.get("descripcion"), "imagen_url": p.get("imagen_url"), "precio": precio,
                 "agotado": agotado, "stock": stock.get(p["id"]) if p.get("tipo") == "simple" else None})
   _cache_menu[sucursal_id] = (time.time(), out)
   return out
