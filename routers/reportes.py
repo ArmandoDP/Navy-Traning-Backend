@@ -10,10 +10,12 @@
 #   app.include_router(reportes_router, prefix="/reportes")
 import json
 import time
+from datetime import datetime, timezone
 from fastapi import APIRouter, HTTPException, Request
+from pydantic import BaseModel
 from services.supabase import supabase
 from routers.metricas.base import periodo, quien
-from routers.checador import _es_admin
+from routers.checador import _es_admin, _staff
 
 router = APIRouter(tags=["Reportes"])
 
@@ -56,6 +58,57 @@ def transacciones(request: Request, sucursal_id: str | None = None, desde: str |
                   p_origen=origen, p_metodo=metodo, p_estatus=estatus, p_q=q[:80],
                   p_offset=0 if todo else max(offset, 0), p_limit=MAX_TODO if todo else POR_PAGINA)
   return {**datos, "por_pagina": POR_PAGINA}
+
+
+# ── Calificaciones: panel interactivo (resumen, coaches, bajas por atender, comentarios) ──────────────────
+#   GET  /reportes/calificaciones/panel?desde=&hasta=&sucursal_id=
+#   GET  /reportes/calificaciones/coach/{staff_id}?desde=&hasta=&sucursal_id=
+#   POST /reportes/calificaciones/{resena_id}/atender   {nota?, deshacer?}
+@router.get("/calificaciones/panel")
+def calificaciones_panel(request: Request, sucursal_id: str | None = None, desde: str | None = None,
+                         hasta: str | None = None, fresco: bool = False):
+  quien(request, sucursal_id)
+  d1, d2, a1, a2 = periodo(request.query_params.get("periodo") or "mes", desde, hasta)
+  datos = _llamar("panel_calificaciones", fresco=fresco, p_desde=d1.isoformat(), p_hasta=d2.isoformat(),
+                  p_suc=sucursal_id or None, p_ant_desde=a1.isoformat(), p_ant_hasta=a2.isoformat())
+  return {**datos, "periodo": {"desde": d1.isoformat(), "hasta": d2.isoformat(),
+                               "ant_desde": a1.isoformat(), "ant_hasta": a2.isoformat()}}
+
+
+@router.get("/calificaciones/coach/{staff_id}")
+def calificaciones_coach(staff_id: str, request: Request, sucursal_id: str | None = None, desde: str | None = None,
+                         hasta: str | None = None, fresco: bool = False):
+  quien(request, sucursal_id)
+  d1, d2, _, _ = periodo(request.query_params.get("periodo") or "mes", desde, hasta)
+  return _llamar("panel_calificaciones_coach", fresco=fresco, p_coach=staff_id,
+                 p_desde=d1.isoformat(), p_hasta=d2.isoformat(), p_suc=sucursal_id or None)
+
+
+class Atencion(BaseModel):
+  nota: str | None = None
+  deshacer: bool = False
+
+
+@router.post("/calificaciones/{resena_id}/atender")
+def atender_calificacion(resena_id: str, body: Atencion, request: Request):
+  """Marca una calificación baja como atendida (quién, cuándo y una nota), o la regresa a pendiente."""
+  s = _staff(request)
+  if not _es_admin(s) and (s.get("rol") or "").lower() != "gerente":
+    raise HTTPException(status_code=403, detail="Solo Dirección y Gerencia pueden atender calificaciones.")
+  if body.deshacer:
+    cambios = {"atendida_at": None, "atendida_por": None, "nota_atencion": None}
+  else:
+    cambios = {"atendida_at": datetime.now(timezone.utc).isoformat(), "atendida_por": s["id"],
+               "nota_atencion": (body.nota or "").strip()[:500] or None}
+  r = supabase.table("reseñas").update(cambios).eq("id", resena_id).execute()
+  if not r.data:
+    raise HTTPException(status_code=404, detail="No encontré esa calificación.")
+  # Que el panel y el detalle del coach muestren el cambio al momento
+  for k in [k for k in _cache if str(k[0]).startswith("panel_calificaciones")]:
+    _cache.pop(k, None)
+  atendio = f"{s.get('nombre') or ''} {s.get('primer_apellido') or ''}".strip()
+  return {"ok": True, "atendida_at": cambios["atendida_at"], "atendio": None if body.deshacer else atendio,
+          "nota": cambios["nota_atencion"]}
 
 
 # ── Los demás reportes: una sola función en la base, reporte(), con la misma forma de respuesta ────────────
