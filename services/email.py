@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo
 
 RESEND_API_KEY = os.getenv("RESEND_API_KEY")
 LOGO_URL        = "https://crm.navytrainingcenter.com/email/logo-navy.png"
+LOGO_BLANCO_URL = "https://crm.navytrainingcenter.com/images/navy-icon-white.png"   # para los encabezados oscuros
 
 MESES = ["enero","febrero","marzo","abril","mayo","junio","julio","agosto",
          "septiembre","octubre","noviembre","diciembre"]
@@ -137,7 +138,7 @@ async def enviar_comprobante_compra(
   sucursal_row = SUCURSAL_ROW_TEMPLATE.format(sucursal=sucursal_nombre) if sucursal_nombre else ""
 
   html = (HTML_TEMPLATE
-    .replace("{{LOGO_URL}}", LOGO_URL)
+    .replace("{{LOGO_URL}}", LOGO_BLANCO_URL)
     .replace("{{NOMBRE1}}", nombre1)
     .replace("{{ITEMS_HTML}}", items_html)
     .replace("{{MONTO}}", f"{monto:,.2f}")
@@ -300,7 +301,7 @@ async def enviar_comprobante_galley(
   )
 
   html = (GALLEY_TEMPLATE
-    .replace("{{LOGO_URL}}", LOGO_URL)
+    .replace("{{LOGO_URL}}", LOGO_BLANCO_URL)
     .replace("{{NOMBRE1}}", e(nombre1))
     .replace("{{SUCURSAL}}", e(sucursal_nombre))
     .replace("{{FOLIO_PEDIDO}}", e(folio_pedido))
