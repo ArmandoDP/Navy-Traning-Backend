@@ -253,7 +253,7 @@ def checkout_paquete(cliente_id: str, paquete_id: str, sucursal_id: str | None, 
       line_items=[{"price_data": producto, "quantity": 1}], metadata=meta,
       payment_intent_data={"metadata": meta, "description": f"{paq['nombre']} — Navy Training Center"},
       success_url=ok_url, cancel_url=cancel_url, locale="es",
-    ))
+    ), msi="MSI" in str(paq.get("codigo_interno") or "").upper())   # meses solo en paquetes marcados como MSI
   return {"url": s.url, "session_id": s.id, "monto": c["monto_hoy"], "recurrente": bool(paq.get("es_recurrente")), "cuenta": cuenta_actual(),
           "promocion": c["promo"]["texto"] if c.get("promo") else None}
 
@@ -362,7 +362,7 @@ def _trial_end(memb) -> int | None:
 
 
 def _preparar_compra(cliente_id: str, paquete_id: str, sucursal_id: str | None, origen: str) -> dict:
-  paq = _uno("paquetes", "id, nombre, precio, vigencia_dias, es_recurrente, estatus, visible_en_app", id=paquete_id)
+  paq = _uno("paquetes", "id, nombre, precio, vigencia_dias, es_recurrente, estatus, visible_en_app, codigo_interno", id=paquete_id)
   if not paq or (paq.get("estatus") and paq["estatus"] != "Activo"):
     raise ValueError("Este paquete no está disponible")
   # Oculto en la app: solo se vende con link de pago o en sucursal
