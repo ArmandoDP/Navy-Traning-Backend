@@ -16,7 +16,7 @@ from services import stripe_service as ss
 from services import promociones as P
 from services.stripe_cuentas import usar_cuenta, cuenta_actual, cuenta_de_sucursal
 from services.stripe_activacion import _uno, CDMX, push_cliente, nombre_sucursal
-from services.email import enviar_comprobante_compra
+from services.email import enviar_comprobante_galley
 
 router = APIRouter()
 
@@ -230,7 +230,7 @@ async def confirmar_pago_pi(pi, venta_id: str | None = None, session_id: str | N
       ch = None
   metodo = ss.etiqueta_metodo(ch)
 
-  items = supabase.table("venta_items").select("producto_id, cantidad, precio_unitario, subtotal, productos(nombre, tipo)")\
+  items = supabase.table("venta_items").select("producto_id, cantidad, precio_unitario, subtotal, productos(nombre, tipo, imagen_url, imagen_email_url)")\
     .eq("venta_id", venta_id).execute().data or []
   resumen = ", ".join(f"{(i.get('productos') or {}).get('nombre', 'Producto')} ×{i['cantidad']}" for i in items)
   concepto = f"The Galley · Pedido #{venta.get('folio')} · {resumen}"[:200]
@@ -304,10 +304,21 @@ async def confirmar_pago_pi(pi, venta_id: str | None = None, session_id: str | N
     print("galley actividad:", e)
 
   # 5. Comprobante y aviso al cliente
+    # 5. Comprobante (correo de The Galley con fotos) y aviso al cliente
   try:
-    await enviar_comprobante_compra(email=cli.get("email"), nombre=cli.get("nombre_completo"), monto=monto,
-      metodo_pago=metodo, folio=fila_pago.get("folio") or f"G{venta.get('folio')}", concepto=concepto,
-      sucursal_nombre=suc_nombre)
+    lineas, ahorro = [], 0.0
+    for i in items:
+      prod = i.get("productos") or {}
+      precio = float(i.get("precio_unitario") or 0)
+      base = _menu_precio(sucursal_id, i["producto_id"]) or precio      # precio sin promo, para mostrar cuánto se ahorró
+      ahorro += max(0.0, base - precio) * i["cantidad"]
+      lineas.append({"nombre": prod.get("nombre", "Producto"), "cantidad": i["cantidad"], "precio": precio,
+                     "subtotal": float(i.get("subtotal") or 0),
+                     "imagen": prod.get("imagen_email_url") or prod.get("imagen_url")})
+    await enviar_comprobante_galley(
+      email=cli.get("email"), nombre=cli.get("nombre_completo"), folio_pedido=venta.get("folio"),
+      items=lineas, total=monto, ahorro=round(ahorro, 2), metodo_pago=metodo, sucursal_nombre=suc_nombre,
+      folio_pago=fila_pago.get("folio") or f"G{venta.get('folio')}")
   except Exception as e:
     print("galley comprobante:", e)
   try:
